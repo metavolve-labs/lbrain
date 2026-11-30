@@ -62,7 +62,7 @@ archive = "lbrain.archive.cli:register"
 archive = "lbrain.archive.mcp:register"
 
 [tool.setuptools]
-packages = ["lbrain", "lbrain.archive", "lbrain.framework", "lbrain.modules"]
+packages = ["lbrain", "lbrain.archive", "lbrain.framework", "lbrain.modules", "lbrain.vocab"]
 
 # The lair framework docs are the AUTHORING CONTRACT for the corpus this engine
 # ranks over — garbage in, confidently-ranked garbage out. They previously lived
@@ -71,6 +71,8 @@ packages = ["lbrain", "lbrain.archive", "lbrain.framework", "lbrain.modules"]
 # install with the tool and are reachable at runtime via `lbrain framework`.
 [tool.setuptools.package-data]
 "lbrain.framework" = ["*.md"]
+# The tokenizer's vocabulary, so a first build fetches nothing for it (see lbrain/vocab/README.txt).
+"lbrain.vocab" = ["*"]
 # role-continuity stays in the source tree. It is not in the free wheel.
 # Tad: the free base ships; the continuity layer does not.
 [tool.setuptools.exclude-package-data]

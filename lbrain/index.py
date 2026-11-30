@@ -123,11 +123,38 @@ def _sup_slugs(raw: str) -> list[str]:
 _ENCODER = None
 
 
+def _bundled_vocab_dir_if_wanted():
+    """The package's own copy of the vocabulary, unless the caller has set a
+    tokenizer cache of their own (theirs wins) or the copy is missing."""
+    import os
+    if os.environ.get("TIKTOKEN_CACHE_DIR") or os.environ.get("DATA_GYM_CACHE_DIR"):
+        return None
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab")
+    return d if os.path.isdir(d) else None
+
+
 def _encoder():
-    """The cl100k_base tokenizer, loaded once on first use."""
+    """The cl100k_base tokenizer, loaded once on first use.
+
+    2026-11-30: the vocabulary ships in the package (lbrain/vocab/). tiktoken reads
+    it as a cached copy and still verifies its hash, so a first build makes no
+    network call for it. The cache setting is applied only for this one load and
+    the caller's environment is put back; if the bundled copy cannot be used,
+    tiktoken's ordinary path (its own cache, then a download) runs as before."""
     global _ENCODER
     if _ENCODER is None:
-        _ENCODER = tiktoken.get_encoding("cl100k_base")
+        import os
+        d = _bundled_vocab_dir_if_wanted()
+        if d is not None:
+            os.environ["TIKTOKEN_CACHE_DIR"] = d
+            try:
+                _ENCODER = tiktoken.get_encoding("cl100k_base")
+            except Exception:
+                _ENCODER = None
+            finally:
+                os.environ.pop("TIKTOKEN_CACHE_DIR", None)
+        if _ENCODER is None:
+            _ENCODER = tiktoken.get_encoding("cl100k_base")
     return _ENCODER
 
 
