@@ -156,7 +156,7 @@ def _run_autosync(tmp_path, edited_file: str, source_pattern: str):
     fake.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n'); fake.chmod(0o755)
     hook = tmp_path / "lbrain-autosync.sh"
     hook.write_text(dialin.HOOK_AUTOSYNC.replace("__LBRAIN_SOURCE_DIRS__", source_pattern)); hook.chmod(0o755)
-    home = tmp_path / "home"; home.mkdir(exist_ok=True)
+    home = tmp_path / "home"; (home / ".lbrain").mkdir(parents=True, exist_ok=True)   # a brain home exists
     env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(home), "LBRAIN_HOME": str(home / ".lbrain"),
            "TMPDIR": str(tmp_path)}
     subprocess.run([str(hook)], input=json.dumps({"tool_input": {"file_path": edited_file}}),
@@ -189,3 +189,21 @@ def test_autosync_lock_lives_in_the_brain_home_and_a_stale_one_is_cleared(tmp_pa
     old = time.time() - 3600; os.utime(stale, (old, old))
     calls, _, _ = _run_autosync(tmp_path, str(tmp_path / "docs" / "a.md"), "docs")
     assert "import" in calls, "a stale lock must not stop re-sync for ever"
+
+
+def test_autosync_never_recreates_a_brain_home_the_user_deleted(tmp_path):
+    """Deleting the brain's folder deletes the memory. A hook still installed must
+    not bring the folder back at the next edit: only `init` creates a home."""
+    import json, subprocess, time
+    bindir = tmp_path / "bin"; bindir.mkdir()
+    log = tmp_path / "calls.log"
+    fake = bindir / "lbrain"; fake.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n'); fake.chmod(0o755)
+    hook = tmp_path / "lbrain-autosync.sh"
+    hook.write_text(dialin.HOOK_AUTOSYNC.replace("__LBRAIN_SOURCE_DIRS__", "docs")); hook.chmod(0o755)
+    gone = tmp_path / "home" / ".lbrain"                       # never created
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path / "home"), "LBRAIN_HOME": str(gone)}
+    subprocess.run([str(hook)], input=json.dumps({"tool_input": {"file_path": str(tmp_path / "docs" / "a.md")}}),
+                   text=True, env=env, check=True)
+    time.sleep(1.0)
+    assert not gone.exists(), "the hook re-created a deleted brain home"
+    assert not log.exists(), "the hook called lbrain with no brain home present"

@@ -181,7 +181,8 @@ printf '%s' "$FILE" | grep -qE '__LBRAIN_SOURCE_DIRS__' || exit 0
 # The lock lives in the brain's home. One older than 10 minutes is a killed run's
 # leftover and is cleared, so a crash never stops re-sync for good.
 LOCKDIR="${LBRAIN_HOME:-$HOME/.lbrain}"
-mkdir -p "$LOCKDIR" 2>/dev/null
+# No brain home: the user removed it (or never ran `lbrain init`). Create nothing.
+[ -d "$LOCKDIR" ] || exit 0
 LOCK="$LOCKDIR/autosync.lock"
 if [ -d "$LOCK" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
   rmdir "$LOCK" 2>/dev/null
