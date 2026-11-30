@@ -240,7 +240,10 @@ def test_a_lock_that_goes_stale_during_the_wait_is_taken_over(tmp_path):
     """The leader dies mid-wait (heartbeat stops): the follower must not sit out its whole
     budget; existing stale takeover applies as soon as the heartbeat crosses STALE_AFTER."""
     home, _ = _mk_home(tmp_path)
-    _fake_lock(home, time.time() - (epoch.STALE_AFTER - 3))   # live now, stale in ~3s
+    # Live now, stale in ~20 s. The margin was 3 s: on a loaded box the follower's own start
+    # took longer than that, so the lock was already stale when it looked, it never waited,
+    # and this test failed the release preflight's cold run (2026-11-30) while passing alone.
+    _fake_lock(home, time.time() - (epoch.STALE_AFTER - 20))
     t0 = time.monotonic()
     rc, text = _Follower(home, "--wait-for-builder", "240").finish(200)
     assert rc == 0, text
