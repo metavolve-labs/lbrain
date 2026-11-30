@@ -318,6 +318,16 @@ def write_templates(target: Path, engine: Path | None = None, sources=None) -> l
             needle = "grep -qE '__LBRAIN_SOURCE_DIRS__'"
             assert body.count(needle) == 1, name
             body = body.replace(needle, f"grep -qE '{pat}'")
+            # A ready hook must not tell its reader to go and edit it.
+            body = body.replace(
+                "# Replace __LBRAIN_SOURCE_DIRS__ with an ERE matching your indexed dirs,\n"
+                "# e.g.  my-notes|second-brain|docs/decisions\n",
+                "# The source pattern below was filled in by `lbrain setup templates`.\n"
+                "# Nothing here needs editing; to change the folders, re-run that command.\n")
+            body = body.replace(
+                " Replace __LBRAIN_SOURCE_DIRS__ as in the recall hook.",
+                " The source pattern below was filled in by `lbrain setup templates`.")
+            assert "__LBRAIN_SOURCE_DIRS__" not in body, name
         p.write_text(body, encoding="utf-8")
         if execbit:
             p.chmod(p.stat().st_mode | 0o111)

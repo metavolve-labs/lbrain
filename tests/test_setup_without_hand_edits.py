@@ -106,3 +106,65 @@ def test_ready_autosync_fires_inside_the_source_only(tmp_path):
 def test_a_source_path_with_a_quote_is_refused_not_pasted_into_a_shell_script(tmp_path):
     with pytest.raises(ValueError):
         dialin.write_templates(tmp_path / "h", sources=[tmp_path / "it's mine"])
+
+
+# --- the security read of 2026-11-30: a "left out" line that was not true -------------
+
+def test_init_exclude_refuses_a_path_that_does_not_exist(tmp_path):
+    """A misspelt path (`secret` for `secrets`) exited 0 and printed "left out"."""
+    proj = tmp_path / "p"; (proj / "secrets").mkdir(parents=True)
+    (proj / "secrets" / "k.md").write_text("# k\n\nAPI_TOKEN=sk-test-FAKE-PLANTED\n")
+    res = CliRunner().invoke(main, ["init", "--yes", "--source", str(proj), "--exclude", str(proj / "secret")])
+    assert res.exit_code != 0
+    assert "does not exist" in res.output and "left out:" not in res.output
+    from lbrain.config import CONFIG_PATH
+    assert (not CONFIG_PATH.exists()) or "secret" not in CONFIG_PATH.read_text(), "a refused exclusion was written"
+
+
+def test_the_left_out_line_reports_how_many_files_it_removed(tmp_path):
+    proj = tmp_path / "p"; (proj / "docs").mkdir(parents=True); (proj / "secrets" / "deep").mkdir(parents=True)
+    (proj / "docs" / "a.md").write_text("# a\n\nfine\n")
+    (proj / "secrets" / "k.md").write_text("# k\n\nx\n"); (proj / "secrets" / "deep" / "j.md").write_text("# j\n\ny\n")
+    res = _init("--source", str(proj), "--exclude", str(proj / "secrets"))
+    assert res.exit_code == 0, res.output
+    assert "2 file(s) removed from what would be indexed" in res.output
+
+
+def test_init_refuses_when_files_under_the_exclusion_would_still_be_indexed(tmp_path, monkeypatch):
+    """The line is made true before it is printed: if the importer would still take a
+    file under the excluded path (whatever the cause), init refuses and writes nothing."""
+    from lbrain import index
+    proj = tmp_path / "p"; (proj / "secrets").mkdir(parents=True)
+    (proj / "secrets" / "k.md").write_text("# k\n\nAPI_TOKEN=sk-test-FAKE-PLANTED\n")
+    monkeypatch.setattr(index, "is_excluded_path", lambda p: False)      # an exclusion that does not bite
+    res = CliRunner().invoke(main, ["init", "--yes", "--source", str(proj), "--exclude", str(proj / "secrets")])
+    assert res.exit_code != 0
+    assert "would STILL be indexed" in res.output and "left out:" not in res.output
+
+
+def _case_insensitive(d) -> bool:
+    (d / "CaseProbe").mkdir()
+    return (d / "caseprobe").exists()
+
+
+def test_exclude_typed_with_a_different_capital_still_leaves_the_folder_out(tmp_path):
+    """On a case-insensitive disk (a Windows drive seen from Linux) `--exclude .../Secrets`
+    for a folder `secrets` printed "left out" and the planted key came back from search."""
+    if not _case_insensitive(tmp_path):
+        pytest.skip("tmp_path fs is case-sensitive; pass --basetemp on DrvFs/APFS")
+    proj = tmp_path / "p"; (proj / "docs").mkdir(parents=True); (proj / "secrets").mkdir()
+    (proj / "docs" / "a.md").write_text("# a\n\nfine\n")
+    (proj / "secrets" / "k.md").write_text("# k\n\nAPI_TOKEN=sk-test-FAKE-PLANTED\n")
+    res = _init("--source", str(proj), "--exclude", str(proj / "Secrets"))
+    assert res.exit_code == 0, res.output
+    assert "1 file(s) removed" in res.output
+    assert CliRunner().invoke(main, ["import"], catch_exceptions=False).exit_code == 0
+    assert "sk-test-FAKE" not in CliRunner().invoke(main, ["search", "PLANTED"], catch_exceptions=False).output
+
+
+def test_a_ready_hook_does_not_tell_its_reader_to_edit_it(tmp_path):
+    proj = tmp_path / "p"; proj.mkdir()
+    dialin.write_templates(tmp_path / "h", sources=[proj])
+    for n in ("lbrain-recall-first.sh", "lbrain-autosync.sh"):
+        body = (tmp_path / "h" / n).read_text()
+        assert "__LBRAIN_SOURCE_DIRS__" not in body and "Nothing here needs editing" in body or "filled in by" in body

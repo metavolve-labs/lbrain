@@ -628,20 +628,63 @@ def init(provider: str, gemini_key: str, api_key: str, api_base: str, assume_yes
             cfg.openai_api_key = api_key
     if sources:
         cfg.sources = [Path(s).expanduser().resolve() for s in sources]
-    left_out: list[str] = []
-    for raw in excludes:
-        ex = Path(raw).expanduser().resolve()
-        if not any(ex == s or s in ex.parents for s in cfg.sources):
+    left_out: list[tuple[str, int]] = []
+    if excludes:
+        from .index import discover, set_exclude_markers
+
+        def _same(a: Path, b: Path) -> bool:
+            try:
+                return os.path.samefile(a, b)
+            except OSError:
+                return False
+
+        def _marker_for(ex: Path) -> str:
+            """The exclusion as the importer will SPELL it: the configured source's own
+            spelling, then each component as the directory listing has it. A marker is
+            compared as text with the walker's path, so on a case-insensitive disk a
+            path typed with a different capital would match nothing (CSO, 2026-11-30)."""
+            for q in [ex, *ex.parents]:
+                for s in cfg.sources:
+                    if _same(q, s):
+                        cur = s
+                        for part in ex.relative_to(q).parts:
+                            try:
+                                names = os.listdir(cur)
+                            except OSError:
+                                names = []
+                            real = part if part in names else next(
+                                (n for n in names if _same(cur / n, cur / part)), part)
+                            cur = cur / real
+                        return str(cur) if cur.is_file() else str(cur) + "/"
             raise click.UsageError(
-                f"--exclude {ex} is not inside any source ({', '.join(str(s) for s in cfg.sources) or 'none configured'}). "
+                f"--exclude {ex} is not inside any source "
+                f"({', '.join(str(s) for s in cfg.sources) or 'none configured'}). "
                 "An exclusion names a folder or file under a source; check the path.")
-        # A marker is matched as a substring of each candidate path: the trailing
-        # slash keeps `secrets/` from also delisting a sibling named `secrets-old`.
-        marker = str(ex) if ex.is_file() else str(ex) + "/"
-        for lst in (cfg.exclude_path_markers, cfg.capture_keep_out):
-            if marker not in lst:
-                lst.append(marker)
-        left_out.append(marker)
+
+        set_exclude_markers(cfg.exclude_path_markers)
+        before = len(discover(list(cfg.sources)))
+        for raw in excludes:
+            ex = Path(raw).expanduser()
+            if not ex.exists():
+                raise click.UsageError(
+                    f"--exclude {ex} does not exist. Name the folder or file exactly as it is on "
+                    "disk; nothing was left out and nothing was written.")
+            ex = ex.resolve()
+            marker = _marker_for(ex)
+            for lst in (cfg.exclude_path_markers, cfg.capture_keep_out):
+                if marker not in lst:
+                    lst.append(marker)
+            # Make the line TRUE before printing it: ask the importer what it would
+            # still take, and refuse if any of it is the excluded path or lies under it.
+            set_exclude_markers(cfg.exclude_path_markers)
+            after_paths = discover(list(cfg.sources))
+            survivors = [f for f in after_paths if _same(f, ex) or any(_same(a, ex) for a in f.parents)]
+            if survivors:
+                raise click.UsageError(
+                    f"--exclude {ex}: {len(survivors)} file(s) under it would STILL be indexed "
+                    f"(first: {survivors[0]}). Nothing was written. Report this; do not import.")
+            left_out.append((marker, before - len(after_paths)))
+            before = len(after_paths)
     # New installs get structured serving. The CODE default stays "prose" on
     # purpose (fail-open to the legacy pipeline on an unrecognized value, and a
     # one-line rollback) — but a fresh install must produce the output the README
@@ -686,8 +729,8 @@ def init(provider: str, gemini_key: str, api_key: str, api_base: str, assume_yes
     from .epoch import serving_db_path
     click.echo(f"  db:       {serving_db_path(cfg)}")
     click.echo(f"  sources:  {len(cfg.sources)} configured")
-    for m in left_out:
-        click.echo(f"  left out: {m}  (never indexed, never captured)")
+    for m, n in left_out:
+        click.echo(f"  left out: {m}  ({n} file(s) removed from what would be indexed; never captured)")
     click.echo(f"  docs:     {stats['docs']}")
     if not active_key:
         click.secho(f"  ⚠️  No {provider} API key set — add it: lbrain init --{'gemini-key' if provider=='gemini' else 'api-key'} <KEY>", fg="yellow")
