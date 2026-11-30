@@ -143,11 +143,14 @@ printf '%s' "$CMD" | grep -qE '(^|[|;&[:space:]])(grep|rg|ag|ack)([[:space:]]|$)
 printf '%s' "$CMD" | grep -qE '__LBRAIN_SOURCE_DIRS__' || exit 0
 printf '%s' "$CMD" | grep -q 'LBRAIN_OK' && exit 0
 
-cat >&2 <<'MSG'
+LBRAIN_BIN=__LBRAIN_BIN__
+[ -x "$LBRAIN_BIN" ] || LBRAIN_BIN=lbrain
+
+cat >&2 <<MSG
 
   lbrain: this searches your indexed knowledge. Recall answers more than grep:
-     lbrain query  "<the question in natural language>"
-     lbrain search "<the literal string>"
+     $LBRAIN_BIN query  "<the question in natural language>"
+     $LBRAIN_BIN search "<the literal string>"
   grep finds where a string is; recall knows what you decided, when, and
   whether it was superseded. Already recalled? prefix: LBRAIN_OK=1 <command>
 
@@ -176,6 +179,11 @@ except Exception: print('')
 " 2>/dev/null)
 
 [ -z "$FILE" ] && exit 0
+
+# The engine, by the absolute path `lbrain setup templates` wrote here (a hook's
+# PATH rarely holds a private environment); falls back to PATH.
+LBRAIN_BIN=__LBRAIN_BIN__
+[ -x "$LBRAIN_BIN" ] || LBRAIN_BIN=lbrain
 printf '%s' "$FILE" | grep -qE '__LBRAIN_SOURCE_DIRS__' || exit 0
 
 # The lock lives in the brain's home. One older than 10 minutes is a killed run's
@@ -192,8 +200,8 @@ if mkdir "$LOCK" 2>/dev/null; then
     trap 'rmdir "$LOCK"' EXIT
     # Re-sync the CONFIGURED sources only. Never pass the edited file's folder:
     # `lbrain import <path>` indexes that path whether or not the user chose it.
-    lbrain import >/dev/null 2>&1
-    lbrain embed --stale >/dev/null 2>&1
+    "$LBRAIN_BIN" import >/dev/null 2>&1
+    "$LBRAIN_BIN" embed --stale >/dev/null 2>&1
   ) &
 fi
 exit 0
@@ -239,8 +247,32 @@ Written by `lbrain setup templates`. Before wiring anything in:
 """
 
 
-def write_templates(target: Path) -> list[Path]:
-    """Write hook + harness templates into `target`. Idempotent overwrite."""
+def default_templates_dir() -> Path:
+    """A folder of its own BESIDE the brain's home (~/.lbrain-hooks by default).
+    Not the working directory: the project is usually an indexed source, and
+    templates written there become the user's notes. Not inside the home: deleting
+    the memory would leave the agent's settings pointing at files that are gone."""
+    home = _config_dir()
+    return home.parent / (home.name + "-hooks")
+
+
+def _engine_path() -> Path | None:
+    """The `lbrain` executable of THIS install, for the hooks to call."""
+    import shutil, sys
+    beside = Path(sys.executable).parent / "lbrain"
+    if beside.is_file():
+        return beside
+    found = shutil.which("lbrain")
+    return Path(found) if found else None
+
+
+def write_templates(target: Path, engine: Path | None = None) -> list[Path]:
+    """Write hook + harness templates into `target`. Idempotent overwrite.
+
+    The hooks get the engine's absolute path (shell-quoted); with none known the
+    placeholder stays and the hooks fall back to `lbrain` on PATH."""
+    import shlex
+    engine = engine or _engine_path()
     target.mkdir(parents=True, exist_ok=True)
     out = []
     for name, body, execbit in (
@@ -251,6 +283,8 @@ def write_templates(target: Path) -> list[Path]:
         ("README.md", TEMPLATES_README, False),
     ):
         p = target / name
+        if execbit and engine is not None:
+            body = body.replace("__LBRAIN_BIN__", shlex.quote(str(engine)))
         p.write_text(body, encoding="utf-8")
         if execbit:
             p.chmod(p.stat().st_mode | 0o111)

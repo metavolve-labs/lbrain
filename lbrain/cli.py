@@ -1509,12 +1509,14 @@ def setup(ctx):
 
 @setup.command("templates")
 @click.option("--dir", "target_dir", type=click.Path(file_okay=False),
-              default="./lbrain-hooks", show_default=True,
-              help="Where to write the hook + harness templates.")
-def setup_templates(target_dir: str):
+              default=None,
+              help="Where to write the hook + harness templates. "
+                   "[default: <brain home>-hooks, beside the memory, never inside your project]")
+def setup_templates(target_dir: str | None):
     """Write hook templates (recall-first, autosync) + harness snippets."""
-    from .dialin import write_templates
-    written = write_templates(Path(target_dir).expanduser().resolve())
+    from .dialin import default_templates_dir, write_templates
+    target = Path(target_dir).expanduser().resolve() if target_dir else default_templates_dir()
+    written = write_templates(target)
     for p in written:
         click.echo(f"  wrote {p}")
     click.secho("  → edit __LBRAIN_SOURCE_DIRS__ in both hooks before wiring "
