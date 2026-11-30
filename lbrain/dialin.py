@@ -70,7 +70,9 @@ THE QUESTIONS
 3. RECALL-FIRST HOOK — "Install a gentle hook that reminds your agent to check
    LBrain before grepping your notes or asserting from memory?"
    Default: yes (warn-only; strict blocking is an opt-in via LBRAIN_FIRST_MODE=block).
-   Then: write the template from `lbrain setup templates`, wire it into the harness.
+   Then: `lbrain setup templates` writes the hooks READY to use (they watch the
+   sources `lbrain init` configured; nothing in them needs editing). Wire them into
+   the harness.
 
 4. AUTO RE-SYNC — "Re-index automatically after you edit indexed files?"
    Default: yes. Then: install the autosync hook template (runs
@@ -92,7 +94,8 @@ THE QUESTIONS
    LBrain does NOT scan what it indexes for secrets. Anything indexed is SERVED to whatever queries the
    brain — point at secrets, never paste them into indexed files. Ask whether any
    folder or file among their sources holds keys, tokens or passwords; if so, leave
-   that path out of the sources (question 1) before the first import.
+   it out BEFORE the first import with `lbrain init --exclude <path>` (repeatable; it
+   is then never indexed and never captured). Do not edit config.toml by hand for this.
 
 9. HISTORY IMPORT — "Want to seed the brain from your existing AI chat history?
    I can hand you an export prompt for the assistant you already use."
@@ -235,7 +238,8 @@ TEMPLATES_README = """\
 
 Written by `lbrain setup templates`. Before wiring anything in:
 
-1. Replace `__LBRAIN_SOURCE_DIRS__` in BOTH hook scripts with an ERE matching
+1. If `lbrain setup templates` printed "ready to wire in", skip this step: the hooks
+   already watch your sources. Otherwise replace `__LBRAIN_SOURCE_DIRS__` in BOTH hook scripts with an ERE matching
    your indexed directories (the ones you `lbrain add-source`d).
 2. Claude Code: merge `claude-code-settings-snippet.json` into your project's
    `.claude/settings.json` (or add the hooks via /config). Other harnesses: call
@@ -266,13 +270,37 @@ def _engine_path() -> Path | None:
     return Path(found) if found else None
 
 
-def write_templates(target: Path, engine: Path | None = None) -> list[Path]:
+def _ere_literal(s: str) -> str:
+    """`s` as a POSIX extended-regex literal (for grep -E)."""
+    return re.sub(r"([\\.\[\]{}()*+?^$|])", r"\\\1", s)
+
+
+def _source_patterns(sources) -> tuple[str, str]:
+    """(recall pattern, autosync pattern) for the hooks' grep -E, from real paths.
+
+    Each path is matched literally and as a WHOLE path component, so a sibling
+    named like the source plus a suffix does not match. Both patterns go inside
+    single quotes in a shell script: a path holding a quote or a newline is
+    refused rather than pasted in.
+    """
+    lits = []
+    for s in sources:
+        s = str(s).rstrip("/")
+        if "'" in s or "\n" in s or not s:
+            raise ValueError(f"a source path with a quote or a newline cannot be written into the hooks: {s!r}")
+        lits.append(_ere_literal(s))
+    alt = "|".join(lits)
+    return (f'({alt})(/|[[:space:]]|"|$)', f"^({alt})(/|$)")
+
+
+def write_templates(target: Path, engine: Path | None = None, sources=None) -> list[Path]:
     """Write hook + harness templates into `target`. Idempotent overwrite.
 
     The hooks get the engine's absolute path (shell-quoted); with none known the
     placeholder stays and the hooks fall back to `lbrain` on PATH."""
     import shlex
     engine = engine or _engine_path()
+    pats = _source_patterns(sources) if sources else None      # may raise: before anything is written
     target.mkdir(parents=True, exist_ok=True)
     out = []
     for name, body, execbit in (
@@ -285,6 +313,21 @@ def write_templates(target: Path, engine: Path | None = None) -> list[Path]:
         p = target / name
         if execbit and engine is not None:
             body = body.replace("__LBRAIN_BIN__", shlex.quote(str(engine)))
+        if execbit and pats is not None:
+            pat = pats[0] if name == "lbrain-recall-first.sh" else pats[1]
+            needle = "grep -qE '__LBRAIN_SOURCE_DIRS__'"
+            assert body.count(needle) == 1, name
+            body = body.replace(needle, f"grep -qE '{pat}'")
+            # A ready hook must not tell its reader to go and edit it.
+            body = body.replace(
+                "# Replace __LBRAIN_SOURCE_DIRS__ with an ERE matching your indexed dirs,\n"
+                "# e.g.  my-notes|second-brain|docs/decisions\n",
+                "# The source pattern below was filled in by `lbrain setup templates`.\n"
+                "# Nothing here needs editing; to change the folders, re-run that command.\n")
+            body = body.replace(
+                " Replace __LBRAIN_SOURCE_DIRS__ as in the recall hook.",
+                " The source pattern below was filled in by `lbrain setup templates`.")
+            assert "__LBRAIN_SOURCE_DIRS__" not in body, name
         p.write_text(body, encoding="utf-8")
         if execbit:
             p.chmod(p.stat().st_mode | 0o111)
