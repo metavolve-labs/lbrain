@@ -545,8 +545,16 @@ def _confirm_local_model(assume_yes: bool) -> bool:
     type=click.Path(),
     help="Directory to index (repeatable)",
 )
+@click.option(
+    "--exclude",
+    "excludes",
+    multiple=True,
+    type=click.Path(),
+    help="A folder or file inside a source to leave OUT of the memory (repeatable): "
+         "never indexed, never captured. Use it for anything holding keys or passwords.",
+)
 def init(provider: str, gemini_key: str, api_key: str, api_base: str, assume_yes: bool,
-         sources: tuple[str, ...]):
+         sources: tuple[str, ...], excludes: tuple[str, ...] = ()):
     """Initialize LBrain config + DB — on-device by default.
 
     Out-of-the-box: `lbrain init --source ./docs --source ./notes` — no key, no
@@ -620,6 +628,20 @@ def init(provider: str, gemini_key: str, api_key: str, api_base: str, assume_yes
             cfg.openai_api_key = api_key
     if sources:
         cfg.sources = [Path(s).expanduser().resolve() for s in sources]
+    left_out: list[str] = []
+    for raw in excludes:
+        ex = Path(raw).expanduser().resolve()
+        if not any(ex == s or s in ex.parents for s in cfg.sources):
+            raise click.UsageError(
+                f"--exclude {ex} is not inside any source ({', '.join(str(s) for s in cfg.sources) or 'none configured'}). "
+                "An exclusion names a folder or file under a source; check the path.")
+        # A marker is matched as a substring of each candidate path: the trailing
+        # slash keeps `secrets/` from also delisting a sibling named `secrets-old`.
+        marker = str(ex) if ex.is_file() else str(ex) + "/"
+        for lst in (cfg.exclude_path_markers, cfg.capture_keep_out):
+            if marker not in lst:
+                lst.append(marker)
+        left_out.append(marker)
     # New installs get structured serving. The CODE default stays "prose" on
     # purpose (fail-open to the legacy pipeline on an unrecognized value, and a
     # one-line rollback) — but a fresh install must produce the output the README
@@ -664,6 +686,8 @@ def init(provider: str, gemini_key: str, api_key: str, api_base: str, assume_yes
     from .epoch import serving_db_path
     click.echo(f"  db:       {serving_db_path(cfg)}")
     click.echo(f"  sources:  {len(cfg.sources)} configured")
+    for m in left_out:
+        click.echo(f"  left out: {m}  (never indexed, never captured)")
     click.echo(f"  docs:     {stats['docs']}")
     if not active_key:
         click.secho(f"  ⚠️  No {provider} API key set — add it: lbrain init --{'gemini-key' if provider=='gemini' else 'api-key'} <KEY>", fg="yellow")
@@ -1512,15 +1536,32 @@ def setup(ctx):
               default=None,
               help="Where to write the hook + harness templates. "
                    "[default: <brain home>-hooks, beside the memory, never inside your project]")
-def setup_templates(target_dir: str | None):
-    """Write hook templates (recall-first, autosync) + harness snippets."""
+@click.option("--source", "sources", multiple=True, type=click.Path(),
+              help="A directory the hooks watch (repeatable). "
+                   "[default: the sources `lbrain init` configured]")
+def setup_templates(target_dir: str | None, sources: tuple[str, ...] = ()):
+    """Write hook templates (recall-first, autosync) + harness snippets.
+
+    With the sources known (from --source, or from `lbrain init`) the hooks are
+    written READY: nothing in them needs editing by hand.
+    """
     from .dialin import default_templates_dir, write_templates
     target = Path(target_dir).expanduser().resolve() if target_dir else default_templates_dir()
-    written = write_templates(target)
+    src = [Path(s).expanduser().resolve() for s in sources]
+    if not src and CONFIG_PATH.exists():
+        src = list(Config.load().sources)
+    try:
+        written = write_templates(target, sources=src or None)
+    except ValueError as e:
+        raise click.UsageError(str(e))
     for p in written:
         click.echo(f"  wrote {p}")
-    click.secho("  → edit __LBRAIN_SOURCE_DIRS__ in both hooks before wiring "
-                "them in (see README.md there)", fg="yellow")
+    if src:
+        click.secho(f"  ✓ hooks watch {len(src)} source folder(s); ready to wire in "
+                    "(see README.md there)", fg="green")
+    else:
+        click.secho("  → no sources known: edit __LBRAIN_SOURCE_DIRS__ in both hooks before "
+                    "wiring them in, or re-run with --source DIR", fg="yellow")
 
 
 @setup.command("record")
