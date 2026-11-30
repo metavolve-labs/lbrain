@@ -207,3 +207,47 @@ def test_autosync_never_recreates_a_brain_home_the_user_deleted(tmp_path):
     time.sleep(1.0)
     assert not gone.exists(), "the hook re-created a deleted brain home"
     assert not log.exists(), "the hook called lbrain with no brain home present"
+
+
+# --------------------------------------------------------------------------- #
+# 2026-11-30: found by a stranger's agent running the dial-in on a clean account #
+# --------------------------------------------------------------------------- #
+
+def test_templates_default_dir_is_beside_the_brain_home_not_in_the_project(tmp_path, monkeypatch):
+    """The default was ./lbrain-hooks: inside the project the user had just indexed,
+    so `doctor` reported the index not current and the templates' README was
+    imported as one of the user's notes at the next sync."""
+    proj = tmp_path / "proj"; proj.mkdir()
+    monkeypatch.chdir(proj)
+    res = CliRunner().invoke(main, ["setup", "templates"])
+    assert res.exit_code == 0, res.output
+    assert not (proj / "lbrain-hooks").exists(), "templates were written into the project"
+    home = dialin._config_dir()
+    hooks = home.parent / (home.name + "-hooks")
+    assert (hooks / "lbrain-autosync.sh").exists()
+    # not inside the memory either: deleting the memory must not leave the
+    # agent's settings pointing at hook files that vanished with it
+    assert home not in hooks.parents
+
+
+def test_written_hooks_call_the_engine_by_absolute_path(tmp_path):
+    """The hooks called a bare `lbrain`. With the engine in its own environment
+    (the normal install) that is not on a hook's PATH and re-sync silently did nothing."""
+    import json, subprocess, time
+    eng = tmp_path / "env with space" / "bin"; eng.mkdir(parents=True)
+    log = tmp_path / "calls.log"
+    fake = eng / "lbrain"; fake.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n'); fake.chmod(0o755)
+    written = dialin.write_templates(tmp_path / "hooks", engine=fake)
+    hook = tmp_path / "hooks" / "lbrain-autosync.sh"
+    body = hook.read_text()
+    assert "__LBRAIN_BIN__" not in body and str(fake) in body
+    hook.write_text(body.replace("__LBRAIN_SOURCE_DIRS__", "docs"))
+    home = tmp_path / "home"; (home / ".lbrain").mkdir(parents=True)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LBRAIN_HOME": str(home / ".lbrain")}  # no lbrain on PATH
+    subprocess.run([str(hook)], input=json.dumps({"tool_input": {"file_path": str(tmp_path / "docs" / "a.md")}}),
+                   text=True, env=env, check=True)
+    for _ in range(50):
+        if log.exists() and "embed" in log.read_text(): break
+        time.sleep(0.1)
+    assert log.exists() and "import" in log.read_text(), "the hook did not reach the engine"
+    assert str(fake) in (tmp_path / "hooks" / "lbrain-recall-first.sh").read_text()
