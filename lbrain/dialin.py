@@ -88,9 +88,11 @@ THE QUESTIONS
    tool?" Default: yes if the harness supports MCP.
    Then (Claude Code): `claude mcp add lbrain -- lbrain mcp`
 
-8. SECRET HYGIENE — "Enable the secret scan on import?" Default: yes.
-   Teach the rule either way: anything indexed is SERVED to whatever queries the
-   brain — point at secrets, never paste them into indexed files.
+8. SECRET HYGIENE — nothing to enable; say this plainly, it is not a question:
+   LBrain does NOT scan what it indexes for secrets. Anything indexed is SERVED to whatever queries the
+   brain — point at secrets, never paste them into indexed files. Ask whether any
+   folder or file among their sources holds keys, tokens or passwords; if so, leave
+   that path out of the sources (question 1) before the first import.
 
 9. HISTORY IMPORT — "Want to seed the brain from your existing AI chat history?
    I can hand you an export prompt for the assistant you already use."
@@ -162,7 +164,7 @@ HOOK_AUTOSYNC = """\
 # lbrain-autosync.sh — PostToolUse hook: re-index after edits to indexed files.
 #
 # Runs `lbrain import` + `lbrain embed --stale` in the background when the agent
-# writes/edits a file under your source dirs. A lock file keeps concurrent edits
+# writes/edits a file under your source dirs (the configured sources only). A lock keeps concurrent edits
 # from piling up imports. Replace __LBRAIN_SOURCE_DIRS__ as in the recall hook.
 set -uo pipefail
 
@@ -176,11 +178,21 @@ except Exception: print('')
 [ -z "$FILE" ] && exit 0
 printf '%s' "$FILE" | grep -qE '__LBRAIN_SOURCE_DIRS__' || exit 0
 
-LOCK="${TMPDIR:-/tmp}/lbrain-autosync.lock"
+# The lock lives in the brain's home. One older than 10 minutes is a killed run's
+# leftover and is cleared, so a crash never stops re-sync for good.
+LOCKDIR="${LBRAIN_HOME:-$HOME/.lbrain}"
+# No brain home: the user removed it (or never ran `lbrain init`). Create nothing.
+[ -d "$LOCKDIR" ] || exit 0
+LOCK="$LOCKDIR/autosync.lock"
+if [ -d "$LOCK" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
+  rmdir "$LOCK" 2>/dev/null
+fi
 if mkdir "$LOCK" 2>/dev/null; then
   (
     trap 'rmdir "$LOCK"' EXIT
-    lbrain import "$(dirname "$FILE")" >/dev/null 2>&1
+    # Re-sync the CONFIGURED sources only. Never pass the edited file's folder:
+    # `lbrain import <path>` indexes that path whether or not the user chose it.
+    lbrain import >/dev/null 2>&1
     lbrain embed --stale >/dev/null 2>&1
   ) &
 fi

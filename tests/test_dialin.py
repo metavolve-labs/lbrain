@@ -132,3 +132,78 @@ def test_doctor_surfaces_setup_drift(tmp_path):
     import json
     payload = json.loads(res.stdout)
     assert any("doctor-visible hook" in w for w in payload["setup_drift"])
+
+
+# --------------------------------------------------------------------------- #
+# 2026-11-30: two findings from a security read of the dial-in                 #
+# --------------------------------------------------------------------------- #
+
+def test_interview_does_not_offer_a_secret_scan_the_engine_does_not_have():
+    """Question 8 asked "Enable the secret scan on import?" with a default of yes.
+    No such scan exists: a user who says yes believes their notes are screened."""
+    p = dialin.INTERVIEW_PROMPT
+    assert "Enable the secret scan" not in p
+    assert "does NOT scan" in p            # the true sentence, said plainly
+    assert "SERVED to whatever queries" in p
+
+
+def _run_autosync(tmp_path, edited_file: str, source_pattern: str):
+    """Run the autosync template with a fake `lbrain` on PATH that logs its arguments."""
+    import json, os, subprocess, time
+    bindir = tmp_path / "bin"; bindir.mkdir()
+    log = tmp_path / "calls.log"
+    fake = bindir / "lbrain"
+    fake.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n'); fake.chmod(0o755)
+    hook = tmp_path / "lbrain-autosync.sh"
+    hook.write_text(dialin.HOOK_AUTOSYNC.replace("__LBRAIN_SOURCE_DIRS__", source_pattern)); hook.chmod(0o755)
+    home = tmp_path / "home"; (home / ".lbrain").mkdir(parents=True, exist_ok=True)   # a brain home exists
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(home), "LBRAIN_HOME": str(home / ".lbrain"),
+           "TMPDIR": str(tmp_path)}
+    subprocess.run([str(hook)], input=json.dumps({"tool_input": {"file_path": edited_file}}),
+                   text=True, env=env, check=True)
+    for _ in range(50):                      # the hook works in the background
+        if log.exists() and "embed" in log.read_text(): break
+        time.sleep(0.1)
+    return log.read_text() if log.exists() else "", env, hook
+
+
+def test_autosync_never_imports_a_path_only_the_configured_sources(tmp_path):
+    """The template ran `lbrain import "$(dirname "$FILE")"`: an edit to
+    /elsewhere/docs-private/x.md, with a source named docs, indexed a folder the
+    user never chose. The hook re-syncs the CONFIGURED sources and nothing else."""
+    outside = tmp_path / "elsewhere" / "docs-private"; outside.mkdir(parents=True)
+    calls, _, _ = _run_autosync(tmp_path, str(outside / "x.md"), "docs")
+    lines = [l.strip() for l in calls.splitlines() if l.strip()]
+    assert "import" in lines, calls          # a bare `lbrain import`: no path argument
+    assert not any(l.startswith("import ") for l in lines), calls
+    assert str(outside) not in calls
+
+
+def test_autosync_lock_lives_in_the_brain_home_and_a_stale_one_is_cleared(tmp_path):
+    """The lock was a folder in the temp dir; a killed run left it behind and
+    re-sync then silently never ran again."""
+    import os, time
+    assert "TMPDIR" not in dialin.HOOK_AUTOSYNC
+    home = tmp_path / "home"; (home / ".lbrain").mkdir(parents=True)
+    stale = home / ".lbrain" / "autosync.lock"; stale.mkdir()
+    old = time.time() - 3600; os.utime(stale, (old, old))
+    calls, _, _ = _run_autosync(tmp_path, str(tmp_path / "docs" / "a.md"), "docs")
+    assert "import" in calls, "a stale lock must not stop re-sync for ever"
+
+
+def test_autosync_never_recreates_a_brain_home_the_user_deleted(tmp_path):
+    """Deleting the brain's folder deletes the memory. A hook still installed must
+    not bring the folder back at the next edit: only `init` creates a home."""
+    import json, subprocess, time
+    bindir = tmp_path / "bin"; bindir.mkdir()
+    log = tmp_path / "calls.log"
+    fake = bindir / "lbrain"; fake.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n'); fake.chmod(0o755)
+    hook = tmp_path / "lbrain-autosync.sh"
+    hook.write_text(dialin.HOOK_AUTOSYNC.replace("__LBRAIN_SOURCE_DIRS__", "docs")); hook.chmod(0o755)
+    gone = tmp_path / "home" / ".lbrain"                       # never created
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path / "home"), "LBRAIN_HOME": str(gone)}
+    subprocess.run([str(hook)], input=json.dumps({"tool_input": {"file_path": str(tmp_path / "docs" / "a.md")}}),
+                   text=True, env=env, check=True)
+    time.sleep(1.0)
+    assert not gone.exists(), "the hook re-created a deleted brain home"
+    assert not log.exists(), "the hook called lbrain with no brain home present"
