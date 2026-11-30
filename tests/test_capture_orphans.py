@@ -633,7 +633,7 @@ def test_capture_keep_out_round_trips_through_the_config_writer(tmp_path, monkey
 
 # --- Grok's real layout: sessions/<url-encoded cwd>/<session id>/chat_history.jsonl (measured on katana 2026-10-17) ---
 
-def _grok_history(g: Path, sid: str, *, cwd_dir: str | None = "%2Fmnt%2Fc%2FUsers%2Fatmta%2Fsource%2Frepos"):
+def _grok_history(g: Path, sid: str, *, cwd_dir: str | None = "%2Fmnt%2Fc%2FUsers%2Fsomeone%2Fsource%2Frepos"):
     d = g / "sessions" / cwd_dir / sid if cwd_dir else g / "sessions" / sid
     d.mkdir(parents=True, exist_ok=True)
     p = d / "chat_history.jsonl"
