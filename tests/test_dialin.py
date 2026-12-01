@@ -53,7 +53,7 @@ def test_templates_written_executable_and_warn_by_default(tmp_path):
     body = recall.read_text(encoding="utf-8")
     # nudge posture is the DEFAULT; blocking is the opt-in — decision #1,
     # onboarding lair 2026-08-09
-    assert 'LBRAIN_FIRST_MODE:-warn' in body
+    assert 'MODE_DEFAULT=warn' in body and 'LBRAIN_FIRST_MODE:-$MODE_DEFAULT' in body
     assert "__LBRAIN_SOURCE_DIRS__" in body  # placeholder must survive verbatim
 
 
