@@ -1582,7 +1582,11 @@ def setup(ctx):
 @click.option("--source", "sources", multiple=True, type=click.Path(),
               help="A directory the hooks watch (repeatable). "
                    "[default: the sources `lbrain init` configured]")
-def setup_templates(target_dir: str | None, sources: tuple[str, ...] = ()):
+@click.option("--recall-first", "recall_mode", type=click.Choice(["warn", "block"]), default="warn",
+              show_default=True,
+              help="The memory-first hook's default: warn reminds and lets the read run; block refuses a read "
+                   "under the indexed folders until the memory has been asked in this session.")
+def setup_templates(target_dir: str | None, sources: tuple[str, ...] = (), recall_mode: str = "warn"):
     """Write hook templates (recall-first, autosync) + harness snippets.
 
     With the sources known (from --source, or from `lbrain init`) the hooks are
@@ -1591,10 +1595,14 @@ def setup_templates(target_dir: str | None, sources: tuple[str, ...] = ()):
     from .dialin import default_templates_dir, write_templates
     target = Path(target_dir).expanduser().resolve() if target_dir else default_templates_dir()
     src = [Path(s).expanduser().resolve() for s in sources]
-    if not src and CONFIG_PATH.exists():
-        src = list(Config.load().sources)
+    left_out: list[str] = []
+    if CONFIG_PATH.exists():
+        _cfg = Config.load()
+        if not src:
+            src = list(_cfg.sources)
+        left_out = list(_cfg.exclude_path_markers)
     try:
-        written = write_templates(target, sources=src or None)
+        written = write_templates(target, sources=src or None, recall_mode=recall_mode, left_out=left_out)
     except ValueError as e:
         raise click.UsageError(str(e))
     for p in written:
@@ -1602,6 +1610,9 @@ def setup_templates(target_dir: str | None, sources: tuple[str, ...] = ()):
     if src:
         click.secho(f"  ✓ hooks watch {len(src)} source folder(s); ready to wire in "
                     "(see README.md there)", fg="green")
+        click.echo(f"  memory-first hook: {recall_mode}"
+                   + (" (a read under the indexed folders is refused until the memory has been asked)"
+                      if recall_mode == "block" else " (a reminder; the read still runs)"))
     else:
         click.secho("  → no sources known: edit __LBRAIN_SOURCE_DIRS__ in both hooks before "
                     "wiring them in, or re-run with --source DIR", fg="yellow")
