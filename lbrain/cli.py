@@ -452,7 +452,7 @@ def doctor(as_json: bool):
         if _eid:
             import sqlite3 as _sq
             try:
-                _c = _sq.connect(f"file:{_edb(CONFIG_DIR, _eid)}?immutable=1", uri=True)
+                _c = _sq.connect(f"file:{_edb(CONFIG_DIR, _eid)}?mode=ro&immutable=1", uri=True)
                 _wm = dict(_c.execute(
                     "SELECT key, value FROM meta WHERE key IN "
                     "('watermark_scan_end','watermark_scan_start')"))
