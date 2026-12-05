@@ -168,8 +168,10 @@ both records' dates and `lbrain doctor` output.
 
 **Symptom.** A record shows a date you didn't write.
 
-**What's happening.** Each date carries its provenance: `dated` (parsed from the content), `file-dated`
-(from the filename), `generated` (from the filesystem). A `file-dated` or `generated` record showing an
+**What's happening.** Each date carries its provenance, strongest first: `verified` (an explicit
+`**Last Updated**: YYYY-MM-DD` line), `as-of` (the newest `as of YYYY-MM-DD` in the text), `dated` (a YAML
+front-matter `date:`, else a date in the filename), `file-dated` (the file's modification time), and
+`generated` (a derived record, dated by the engine). A `file-dated` or `generated` record showing an
 unexpected date is LBrain being *honest about a weak source*, not inventing a timestamp.
 
 **Fix.** Put a real date in the document. Nothing invents a plausible value to fill the gap — that's a house
@@ -224,9 +226,11 @@ come back with equal standing and no indication which one won.
 
 **What's happening.** Two mechanisms interact badly on a cold corpus:
 
-1. **A record is `dated` only if its *filename* carries a date** (`decision-2025-11-03.md`). Content dates
-   are not parsed — a file whose body says `Date: 2026-05-14` still reports `file-dated`, taken from the
-   filesystem mtime.
+1. **A record carries a real date only if it states one in a form the engine reads.** Four forms are read,
+   strongest first: a `**Last Updated**: 2026-05-14` line, the phrase `as of 2026-05-14` in the text, a
+   `date: 2026-05-14` line in the YAML front matter, or a date in the *filename* (`decision-2025-11-03.md`).
+   Nothing else is parsed — a file whose body only says `Date: 2026-05-14` still reports `file-dated`,
+   taken from the filesystem mtime.
 2. **Bulk imports flatten mtimes.** Copy, clone, sync, restore from backup, or unzip an export and every
    file's mtime becomes *today*. Every record now claims the same age.
 
@@ -250,8 +254,9 @@ install; the history simply did not survive the import.
   or renamed with its real date. This is real work on a large archive, and it is the only path that ends
   with a corpus you can trust unattended.
 - **Restore the dates.** Where the real date is recoverable — from git history, filename convention,
-  content headers, an export manifest — put it in the **filename**. That is what promotes a record from
-  `file-dated` to `dated` and gives supersession something to order by.
+  content headers, an export manifest — put it in the **front matter** (`date: YYYY-MM-DD`, which travels
+  inside the file and survives a copy) or in the **filename**. Either promotes a record from `file-dated`
+  to `dated` and gives supersession something to order by.
 - **Run a calibration period.** If you are not going to vet, then know what you have: treat early answers
   as leads rather than doctrine, check the cited record yourself, and correct as you go. **State this
   expectation to yourself up front** — the danger is not an imperfect corpus, it is an imperfect corpus
