@@ -413,20 +413,26 @@ def archives_cmd(namespace, verify):
     """List Tier-2 archived records."""
     cfg = Config.load()
     store = _open(cfg)
-    rows = ArchiveStore(store.db, store.embedding_dim).list_archives(namespace=namespace)
+    astore = ArchiveStore(store.db, store.embedding_dim)
+    rows = astore.list_archives(namespace=namespace)
+    notes = astore.listing_notes(rows, CONFIG_DIR / "archive") if rows else {}
     store.close()
     if not rows:
         click.echo("  No archives yet. Create one with `lbrain archive`.")
         return
     gateway = getattr(cfg, "arweave_gateway", "https://arweave.net")
     arweave_total = settled = 0
-    click.secho(f"--- {len(rows)} archived record(s) ---", fg="cyan")
+    n_sup = sum("superseded" in v for v in notes.values()); n_gone = sum("payload file gone" in v for v in notes.values())
+    extra = (f"; {n_sup} superseded by a newer snapshot of the same session (recall does not serve them)" if n_sup else "") \
+        + (f"; {n_gone} with no payload file on disk" if n_gone else "")
+    click.secho(f"--- {len(rows)} archived record(s){extra} ---", fg="cyan")
     for r in rows:
         import datetime as _dt
         when = _dt.datetime.fromtimestamp(r["created"], _dt.timezone.utc).strftime("%Y-%m-%d %H:%M") if r["created"] else "?"  # UTC frame
         flag = "  ⨯ SHREDDED" if r["shredded"] else ""
         click.secho(f"  {r['txid']}{flag}", fg=("red" if r["shredded"] else "yellow"))
-        click.echo(f"     {r['title']}  ·  {when}  ·  {r['namespace']}  ·  {r['n_bytes']}B  ·  {r['transport']}")
+        note = "".join(f"  ·  {x}" for x in notes.get(r["txid"], []))
+        click.echo(f"     {r['title']}  ·  {when}  ·  {r['namespace']}  ·  {r['n_bytes']}B  ·  {r['transport']}{note}")
         if verify and not r["shredded"]:
             if r["transport"] in ("arweave", "arweave-l1", "l1"):
                 arweave_total += 1

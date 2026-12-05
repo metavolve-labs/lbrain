@@ -265,6 +265,31 @@ class ArchiveStore:
             "FROM archives ORDER BY created DESC"
         ).fetchall()
 
+    def listing_notes(self, rows, archive_dir=None) -> dict:
+        """What a listing must say about each row so it does not overstate what is there (CSO, 2026-11-20: her
+        listing still showed 109 snapshots whose payload files she had removed, each printed like a live one).
+        Returns {txid: [labels]}. Two labels, both read-only facts:
+          - "superseded": a larger (newer) snapshot of the same session exists; recall serves that one, not this.
+          - "payload file gone": a local-transport row whose <archive_dir>/<txid>.bin is not on disk, so
+            `retrieve` cannot return it. The row's indexed text, if any, is unaffected.
+        Nothing is changed or removed: this is the non-destructive counterpart of `superseded_ids`."""
+        from pathlib import Path
+        sup_txids = set()
+        sup = self.superseded_ids()
+        if sup:
+            q = "SELECT txid FROM archives WHERE archive_id IN (%s)" % ",".join("?" * len(sup))
+            sup_txids = {r["txid"] for r in self.db.execute(q, tuple(sup)).fetchall()}
+        out = {}
+        for r in rows:
+            labels = []
+            if r["txid"] in sup_txids:
+                labels.append("superseded")
+            if archive_dir is not None and r["transport"] == "local" and not r["shredded"] \
+                    and not (Path(archive_dir) / f"{r['txid']}.bin").exists():
+                labels.append("payload file gone")
+            out[r["txid"]] = labels
+        return out
+
     def count_live(self) -> int:
         return self.db.execute(
             "SELECT COUNT(*) AS n FROM archives WHERE shredded = 0"
