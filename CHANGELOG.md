@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.12 — 2026-12-05
+
+Documentation only. No code path changes; the engine is 0.1.11's.
+
+- The README's links are absolute, so they work on the package index page (they were relative and led nowhere there).
+- `docs/DEVELOPER-NOTES.md` and `AGENTS.md` now say what the engine does about dates: a record carries a real date when
+  it has a `**Last Updated**:` line, `as of YYYY-MM-DD` in the text, a front-matter `date:`, or a date in the filename.
+  They said only the filename counted.
+- `AGENTS.md` names the six agent tools (seven with the archive extra) and the `lbrain mcp` command; it named five
+  and a launcher that exists only in the repository.
+
 ## 0.1.11 — 2026-11-23
 
 0.1.10 and 0.1.10.post1 shipped with no entry here. This note does not reconstruct them.
