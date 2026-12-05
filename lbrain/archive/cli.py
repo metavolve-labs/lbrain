@@ -271,7 +271,7 @@ def recall(query, k, namespace, chars):
     embedder = make_embedder(cfg)
     try:
         q_vec = embedder.embed_one(query)
-        rows = ArchiveStore(store.db, store.embedding_dim).search_archives(q_vec, k=k, namespace=namespace)
+        rows = ArchiveStore(store.db, store.embedding_dim, write=False).search_archives(q_vec, k=k, namespace=namespace)
     finally:
         embedder.close()
         store.close()
@@ -413,7 +413,7 @@ def archives_cmd(namespace, verify):
     """List Tier-2 archived records."""
     cfg = Config.load()
     store = _open(cfg)
-    astore = ArchiveStore(store.db, store.embedding_dim)
+    astore = ArchiveStore(store.db, store.embedding_dim, write=False)
     rows = astore.list_archives(namespace=namespace)
     notes = astore.listing_notes(rows, CONFIG_DIR / "archive") if rows else {}
     store.close()

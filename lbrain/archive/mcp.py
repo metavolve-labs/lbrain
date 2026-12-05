@@ -41,7 +41,7 @@ def register(mcp) -> None:
         store = open_store(cfg)
         embedder = make_embedder(cfg)
         try:
-            astore = ArchiveStore(store.db, store.embedding_dim)
+            astore = ArchiveStore(store.db, store.embedding_dim, write=False)
             rows = astore.search_archives(embedder.embed_one(query), k=k, namespace=namespace)
             if not rows:
                 return "No archived records matched."
