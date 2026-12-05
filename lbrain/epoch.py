@@ -688,6 +688,16 @@ def open_store(cfg, *, for_write: bool = False):
         raise refuse_tree_missing(home)
     eid = current_epoch_id(home)
     if eid is None:
+        # A READ of a legacy home whose database is absent must not create one: the folder can exist with no
+        # brain in it (a home whose config was never written, a path a tool only probed), and an empty brain.db
+        # minted by `stats` or a recall then looks like a brain that holds nothing. Writers and `lbrain init`
+        # (LBRAIN_CREATE_HOME=1) create; a read fails with the reason.
+        import os as _os
+        from .store import HomeMissingError
+        if not for_write and _os.environ.get("LBRAIN_CREATE_HOME") != "1" and not Path(cfg.db_path).exists():
+            raise HomeMissingError(
+                f"no brain database at {cfg.db_path}; refusing to create one on a read. "
+                "Run `lbrain init` to create a home, or `lbrain import <dir>` to build this one.")
         return Store(cfg.db_path, embedding_dim=cfg.embedding_dim)
     if for_write:
         raise EpochError(

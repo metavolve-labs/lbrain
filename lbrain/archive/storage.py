@@ -36,10 +36,17 @@ CREATE INDEX IF NOT EXISTS idx_archives_source ON archives(source_hash);
 class ArchiveStore:
     """Tier-2 archive tables + queries over a shared sqlite connection."""
 
-    def __init__(self, db: sqlite3.Connection, embedding_dim: int = 1536):
+    def __init__(self, db: sqlite3.Connection, embedding_dim: int = 1536, write: bool = True):
+        """``write=False`` is the READ surface (listing, recall): it creates nothing. A brain that never archived
+        has no archive tables, and a read of it answers "nothing archived" instead of writing schema into it."""
         self.db = db
         self.embedding_dim = embedding_dim
-        self.ensure_schema()
+        if write:
+            self.ensure_schema()
+
+    def has_archive_tables(self) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone() is not None
 
     def ensure_schema(self) -> None:
         self.db.executescript(_ARCHIVE_SCHEMA)
@@ -181,6 +188,8 @@ class ArchiveStore:
         session that was captured N times occupies one result, not N.
         Each archive is scored by its BEST vector: the whole-snapshot vector, or any of its chunk vectors when it
         has them; the preview (``snapshot`` in the result) is the best-matching chunk's text when a chunk won."""
+        if not self.has_archive_tables():
+            return []
         skip = set() if include_superseded else self.superseded_ids()
         pool = max(k * 3, 15) + len(skip)
         best: dict[int, tuple[float, str | None]] = {}
@@ -255,6 +264,8 @@ class ArchiveStore:
         self.db.commit()
 
     def list_archives(self, namespace: str | None = None) -> list:
+        if not self.has_archive_tables():
+            return []
         if namespace:
             return self.db.execute(
                 "SELECT txid, title, namespace, n_bytes, created, shredded, transport "
