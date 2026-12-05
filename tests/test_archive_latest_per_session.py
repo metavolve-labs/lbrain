@@ -83,3 +83,19 @@ def test_superseded_snapshots_do_not_starve_k(tmp_path):
         _add(st, f"a{i}", "sess-A", 100 + i, float(i), _vec(1, 0.001 * i))
     _add(st, "b", "sess-B", 10, 1.0, _vec(1, 0.5))
     assert sorted(_txids(st.search_archives(_vec(1, 0), k=2))) == ["a19", "b"]
+
+
+def test_listing_says_superseded_and_payload_gone_and_changes_nothing(tmp_path):
+    st = _store(tmp_path)
+    _add(st, "old", "sess-1", 100, 1.0, _vec(1.0))
+    _add(st, "new", "sess-1", 300, 2.0, _vec(1.0))
+    _add(st, "solo", "sess-2", 50, 3.0, _vec(0.0, 1.0))
+    d = tmp_path / "archive"; d.mkdir()
+    (d / "new.bin").write_bytes(b"x")                      # only the newest snapshot still has its payload file
+    rows = st.list_archives()
+    notes = st.listing_notes(rows, d)
+    assert notes["old"] == ["superseded", "payload file gone"]
+    assert notes["new"] == []
+    assert notes["solo"] == ["payload file gone"]           # not superseded: the only snapshot of its session
+    assert st.listing_notes(rows)["old"] == ["superseded"]  # no folder given: the file question is not asked
+    assert len(st.list_archives()) == 3 and st.get_archive("old")["snapshot"] == "snap old"   # read-only
