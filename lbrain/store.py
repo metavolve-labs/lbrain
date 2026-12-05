@@ -195,7 +195,7 @@ class Store:
             self.embedding_dim = embedding_dim
             self.immutable = True
             self.db = sqlite3.connect(
-                f"file:{db_path}?immutable=1", uri=True)
+                f"file:{db_path}?mode=ro&immutable=1", uri=True)
             if not hasattr(self.db, "enable_load_extension"):
                 raise SqliteExtensionError(
                     "This Python was built without SQLite loadable-extension support "

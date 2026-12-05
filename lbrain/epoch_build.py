@@ -1437,7 +1437,7 @@ def satisfying_epoch(home: Path, invoked_ns: int, prior_eid: str | None, *,
     if not db.is_file():
         return None
     try:
-        con = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
+        con = sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)
         try:
             meta = dict(con.execute(
                 "SELECT key, value FROM meta WHERE key IN ('epoch_id','watermark_scan_end')"))
