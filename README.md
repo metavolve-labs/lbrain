@@ -16,7 +16,7 @@
 > **WORKER**, not a more personable chatbot.
 
 > **Beta.** Early software from a small team, with no independent security audit yet. Keep backups, as
-> you would with any beta; [`docs/BACKUP-AND-RESTORE.md`](docs/BACKUP-AND-RESTORE.md) says what to copy,
+> you would with any beta; [`docs/BACKUP-AND-RESTORE.md`](https://github.com/metavolve-labs/lbrain/blob/main/docs/BACKUP-AND-RESTORE.md) says what to copy,
 > how to prove the copy readable, and the two restore routes.
 
 **Local memory for AI that knows which record to trust.**
@@ -65,8 +65,8 @@ $ lbrain query "what flag do deploys use?"
 ```
 
 Real output from the bundled sample corpus, trimmed for width. Reproduce it yourself: the corpus
-ships in [`examples/demo-corpus`](examples/demo-corpus), and the terminal-recording script is
-[`examples/demo.tape`](examples/demo.tape).
+ships in [`examples/demo-corpus`](https://github.com/metavolve-labs/lbrain/tree/main/examples/demo-corpus), and the terminal-recording script is
+[`examples/demo.tape`](https://github.com/metavolve-labs/lbrain/blob/main/examples/demo.tape).
 
 Both deploy notes match the question. Only one is current. LBrain puts the current decision first,
 keeps the old one visible but marks it `SUPERSEDED`, and identifies unrelated matches as
@@ -184,12 +184,12 @@ the model coming *down*, not your notes going *up*); after that, embedding is fu
 > [!IMPORTANT]
 > **Importing an old archive?** A cold import of old notes will serve old decisions as current —
 > a bulk copy resets every file date to today, so newest-wins has nothing to order by. Read
-> [this first](docs/DEVELOPER-NOTES.md#10-importing-an-existing-pile-of-notes-yesterdays-doctrine-served-as-todays):
+> [this first](https://github.com/metavolve-labs/lbrain/blob/main/docs/DEVELOPER-NOTES.md#10-importing-an-existing-pile-of-notes-yesterdays-doctrine-served-as-todays):
 > either vet it, restore the dates, or knowingly run a calibration period.
 
 ## Connect it to an agent
 
-**Start with [`AGENTS.md`](AGENTS.md)** — it is written to the agent itself: how to stand LBrain up
+**Start with [`AGENTS.md`](https://github.com/metavolve-labs/lbrain/blob/main/AGENTS.md)** — it is written to the agent itself: how to stand LBrain up
 cleanly for its human, and the contract for consuming what it serves.
 
 ```bash
@@ -319,7 +319,7 @@ the controlling variable — the axis these works leave open, and the axis LBrai
 `lbrain init` uses `local` unless you pass a key **on the command line**. A key sitting in your
 environment is never treated as consent to send your corpus to a third party. Every network call
 LBrain can make is listed in the [Privacy Policy](https://lbrain.ai/privacy.html), §3. See
-[`docs/KEYS.md`](docs/KEYS.md).
+[`docs/KEYS.md`](https://github.com/metavolve-labs/lbrain/blob/main/docs/KEYS.md).
 
 ## Known issues — read this before filing
 
@@ -350,7 +350,7 @@ lbrain doctor
 Prints the **effective** config with per-setting provenance — `[config]` vs `[DEFAULT]` — and
 whether your stored vectors match your current embedding settings. Include its output in any issue.
 
-[`docs/DEVELOPER-NOTES.md`](docs/DEVELOPER-NOTES.md) covers the symptoms that look like bugs and
+[`docs/DEVELOPER-NOTES.md`](https://github.com/metavolve-labs/lbrain/blob/main/docs/DEVELOPER-NOTES.md) covers the symptoms that look like bugs and
 aren't — switching embedding providers on an existing brain, two brains on one machine,
 imported-but-not-embedded records, and why a note can vanish from results without being deleted.
 
@@ -381,11 +381,11 @@ can be claimed at [lbrain.ai/claim.html](https://lbrain.ai/claim.html).
 
 ## More
 
-- [`docs/DESIGN-binding-aware-serving.md`](docs/DESIGN-binding-aware-serving.md) — the serving design and its review record
-- [`docs/BACKUP-AND-RESTORE.md`](docs/BACKUP-AND-RESTORE.md) — what to copy, how to verify it, how to restore, what prune makes unrecoverable
-- [`docs/lair-framework/`](docs/lair-framework/) — the organizing convention LBrain reads
-- [`contrib/`](contrib/) — session-capture hooks, a shared-key proxy
-- [`Dockerfile`](Dockerfile), [`docker-compose.kite.yml`](docker-compose.kite.yml) — containerized deployment
+- [`docs/DESIGN-binding-aware-serving.md`](https://github.com/metavolve-labs/lbrain/blob/main/docs/DESIGN-binding-aware-serving.md) — the serving design and its review record
+- [`docs/BACKUP-AND-RESTORE.md`](https://github.com/metavolve-labs/lbrain/blob/main/docs/BACKUP-AND-RESTORE.md) — what to copy, how to verify it, how to restore, what prune makes unrecoverable
+- [`docs/lair-framework/`](https://github.com/metavolve-labs/lbrain/tree/main/docs/lair-framework/) — the organizing convention LBrain reads
+- [`contrib/`](https://github.com/metavolve-labs/lbrain/tree/main/contrib/) — session-capture hooks, a shared-key proxy
+- [`Dockerfile`](https://github.com/metavolve-labs/lbrain/blob/main/Dockerfile), [`docker-compose.kite.yml`](https://github.com/metavolve-labs/lbrain/blob/main/docker-compose.kite.yml) — containerized deployment
 
 **Truth hierarchy:** your source files are authoritative; the index is a derivative cache. If they
 disagree, trust the file and re-sync: `lbrain epoch build` on an epoch-managed home (one with
@@ -397,6 +397,6 @@ find it.
 
 ## License
 
-BSD-3-Clause — see [LICENSE](LICENSE). Copyright (c) 2026 Metavolve Labs, Inc.
+BSD-3-Clause — see [LICENSE](https://github.com/metavolve-labs/lbrain/blob/main/LICENSE). Copyright (c) 2026 Metavolve Labs, Inc.
 
 Patents pending. The licence covers the code; it does not grant patent rights.
