@@ -26,7 +26,7 @@ lbrain stats                                       # confirm: docs / 100% covera
 
 ```bash
 # Claude Code
-claude mcp add -s user lbrain -- /path/to/lbrain/scripts/lbrain-mcp
+claude mcp add -s user lbrain -e LBRAIN_HOME="$HOME/.lbrain" -- lbrain mcp
 
 # Any client speaking streamable-http
 lbrain mcp --transport streamable-http --host 127.0.0.1 --port 7370
@@ -34,7 +34,7 @@ lbrain mcp --transport streamable-http --host 127.0.0.1 --port 7370
 
 > ⚠️ **The HTTP transport has no built-in auth and exposes the entire corpus.** Bind to `127.0.0.1`, or put authenticated TLS ingress in front. Never publish it on a public interface, and never suggest `--host 0.0.0.0` as a convenience.
 
-Five tools: `lair_query`, `lair_search`, `lair_protocol_check`, `lair_check_action`, `lair_stats` (plus `lair_deep_recall` when the optional archive extra is installed). Prefer `lair_query` / `lair_search` over grep/Read when asking "have we decided/discussed/built this before?"
+Six tools: `lair_query`, `lair_search`, `lair_protocol_check`, `lair_check_action`, `lair_whoami`, `lair_stats` (plus `lair_deep_recall` when the optional archive extra is installed). Prefer `lair_query` / `lair_search` over grep/Read when asking "have we decided/discussed/built this before?"
 
 ---
 
@@ -86,7 +86,7 @@ lbrain lair-from-repo /path/to/repo               # write it to the lairs dir + 
 
 Status/Priority are inferred deterministically (not by the model); you get a conformant `LAIR.md` with a current-state table, architecture, key files, and decisions. Run it across the user's active repos on day one to bootstrap a real memory base in minutes. **Lair creation is human-gated by design** — show the `--dry-run` first and let the user approve what enters their canon.
 
-> ⚠️ **The cold-import hazard — read before importing an archive.** Records are `dated` only when the *filename* carries a date. A bulk copy resets every mtime to today, so newest-wins has nothing to order by and **yesterday's doctrine gets served as today's**. Before importing an existing pile of notes: vet it, restore the dates, or tell your human you are knowingly running a calibration period. See [`docs/DEVELOPER-NOTES.md`](docs/DEVELOPER-NOTES.md#10-importing-an-existing-pile-of-notes-yesterdays-doctrine-served-as-todays).
+> ⚠️ **The cold-import hazard — read before importing an archive.** Records carry a real date only when they state one in a form the engine reads: a `**Last Updated**:` line, `as of YYYY-MM-DD` in the text, a front-matter `date:`, or a date in the filename. A bulk copy resets every mtime to today, so newest-wins has nothing to order by and **yesterday's doctrine gets served as today's**. Before importing an existing pile of notes: vet it, restore the dates, or tell your human you are knowingly running a calibration period. See [`docs/DEVELOPER-NOTES.md`](docs/DEVELOPER-NOTES.md#10-importing-an-existing-pile-of-notes-yesterdays-doctrine-served-as-todays).
 
 ---
 
