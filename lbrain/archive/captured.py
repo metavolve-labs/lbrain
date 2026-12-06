@@ -467,9 +467,72 @@ def _when(captured_at: str) -> str:
     return captured_at.replace("T", " ")[:16] + "Z" if captured_at else "time unknown"
 
 
+LEGACY_POINTER_MAX = 20
+
+
+def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGACY_POINTER_MAX) -> list[str]:
+    """Pointer lines for a home with NO epochs, read from its own ``archives`` table. Bounded and read-only:
+    - only when the home is not epoch-managed (an epoch home keeps the spool path above, unchanged);
+    - only a database that lies inside ``home`` (a config pointing elsewhere gets no line, as before);
+    - only rows not shredded and created since ``floor``; the newest capture per session, at most ``limit`` sessions;
+    - any database problem means no lines, never an error: a session start must not break on the pointer."""
+    from ..identity import redact_secrets
+
+    home = Path(home)
+    try:
+        from ..epoch import current_epoch_id
+        if current_epoch_id(home) is not None:
+            return []
+        db = Path(cfg.db_path).resolve()
+        db.relative_to(home.resolve())
+    except Exception:
+        return []
+    if not db.is_file():
+        return []
+    try:
+        con = _connect_ro(db, False)
+    except sqlite3.Error:
+        return []
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
+            return []
+        rows = con.execute("SELECT archive_id, txid, title, snapshot, tags, created FROM archives "
+                           "WHERE shredded = 0 AND created >= ? ORDER BY created DESC, archive_id DESC",
+                           (floor.timestamp(),)).fetchall()
+        has_chunks = bool(con.execute("SELECT 1 FROM sqlite_master WHERE name='archive_chunks'").fetchone())
+        by_session: dict[str, list] = {}
+        for r in rows:
+            try:
+                tags = json.loads(r["tags"] or "{}")
+            except ValueError:
+                tags = {}
+            sid = str((tags.get("LBrain-SessionId") if isinstance(tags, dict) else "") or r["title"] or r["txid"])
+            by_session.setdefault(sid, []).append(r)
+        newest = sorted(by_session.items(), key=lambda kv: kv[1][0]["created"], reverse=True)
+        lines = []
+        for sid, group in reversed(newest[:limit]):          # oldest first, like the spool path
+            r = group[0]
+            n_arch = (con.execute("SELECT COUNT(*) FROM archive_chunks WHERE archive_id = ?",
+                                  (r["archive_id"],)).fetchone()[0] if has_chunks else 0)
+            at = datetime.fromtimestamp(float(r["created"]), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            terms = top_terms(redact_secrets(r["snapshot"] or ""), 5, fts_db=db)
+            more = f" (+{len(group) - 1} earlier capture(s) of this session)" if len(group) > 1 else ""
+            lines.append(redact_secrets(
+                f"captured session {_short(sid)} ({_when(at)}): {n_arch} chunks, deep recall only: use lbrain recall; "
+                "ask recall about: " + (", ".join(terms) if terms else "(no terms: empty snapshot)") + more))
+        if len(newest) > limit:
+            lines.append(f"({len(newest) - limit} more captured session(s) in this window are not listed)")
+        return lines
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+
 def pointer_lines(home: Path, cfg, *, hours: float = 24.0, now: datetime | None = None) -> list[str]:
     """One line per session captured in the last ``hours`` (its newest capture; earlier captures of the same session
-    are counted on that line). Published = the swept receipt exists (receipts are written after publish)."""
+    are counted on that line). Published = the swept receipt exists (receipts are written after publish).
+    A home with no epochs has no spool: its lines come from its own archive table (``_legacy_pointer_lines``)."""
     from ..identity import redact_secrets
     from ..spool import PAYLOAD_SUFFIX, META_SUFFIX, staged_items, swept_items, sweep_receipt_path
 
@@ -489,7 +552,9 @@ def pointer_lines(home: Path, cfg, *, hours: float = 24.0, now: datetime | None 
         rc = sweep_receipt_path(meta)
         entries.append((t, meta, m, _read_json(rc) if rc.is_file() else None))
     if not entries:
-        return []
+        # 2026-12-06: a home with no epochs never stages (``lbrain capture`` archives directly there), so the spool is
+        # empty and this hook said nothing on exactly the install the documents describe. Read that home's own archive.
+        return _legacy_pointer_lines(home, cfg, floor)
     by_session: dict[str, list] = {}
     for e in entries:
         key = str(e[2].get("session_id") or e[2].get("sha256") or e[1].name)
