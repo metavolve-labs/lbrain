@@ -92,6 +92,10 @@ class ArchiveStore:
         at the end, or none of it does."""
         self._in_batch = True
         try:
+            # An explicit BEGIN: without it a SAVEPOINT opened first would itself start the transaction, and releasing
+            # it would COMMIT, so the first optional write would be visible before the rest (measured 2026-12-06).
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN")
             yield
             self.db.commit()
         except BaseException:
@@ -137,26 +141,49 @@ class ArchiveStore:
         self.db.execute("UPDATE archives SET embedded = 1 WHERE archive_id = ?", (aid,))
         self._commit()
 
-    def superseded_ids(self) -> set[int]:
+    def superseded_ids(self, route: str = "record") -> set[int]:
         """Archive rows superseded by a NEWER snapshot of the same session, not shredded, same namespace.
 
         A session is captured whole at every SessionEnd and boundary, so one session becomes many archives
         (measured on a live home: 104 archives were 8 sessions). A transcript only grows, so the largest snapshot
         of a title (the session id) is its newest; every smaller one is superseded. NON-DESTRUCTIVE: superseded
         rows stay in the table and stay retrievable by txid; recall just stops serving them. Shredding them is a
-        separate, explicit decision. Ties in size keep the most recently created row."""
+        separate, explicit decision. Ties in size keep the most recently created row.
+
+        ``route`` (2026-12-06): supersession is per route. ``"record"`` is the rule above, for listing and text
+        search: the largest capture is the session's record whether or not it has vectors. ``"vector"`` is for vector
+        recall and for dropping derived chunks: a capture with NO vector and NO chunks (its embedding was cut off, or
+        no embedder was there) cannot displace one that has them, so the keeper is the largest INDEXED capture of the
+        session; when none is indexed it is the largest, as on the record route."""
+        if route not in ("record", "vector"):
+            raise ValueError(f"superseded_ids: route is 'record' or 'vector', not {route!r}")
+        return ArchiveStore._supersession(self, route)[0]   # by class: read paths pass a bare namespace holding .db
+
+    def _supersession(self, route: str) -> tuple[set[int], dict[int, int]]:
+        """(superseded ids, {vector keeper id: record keeper id} for each session whose vector keeper is NOT its newest
+        capture). The second is empty on the record route."""
         rows = self.db.execute(
-            "SELECT archive_id, title, namespace, n_bytes, created FROM archives "
+            "SELECT archive_id, title, namespace, n_bytes, created, embedded FROM archives "
             "WHERE shredded = 0 AND title != ''"
         ).fetchall()
+        chunked = self.chunked_archive_ids() if route == "vector" else set()
         best: dict[tuple[str, str], tuple[int, float, int]] = {}
+        best_indexed: dict[tuple[str, str], tuple[int, float, int]] = {}
         for r in rows:
             key = (r["title"], r["namespace"])
             cand = (r["n_bytes"], r["created"], r["archive_id"])
             if key not in best or cand > best[key]:
                 best[key] = cand
-        keep = {v[2] for v in best.values()}
-        return {r["archive_id"] for r in rows if r["archive_id"] not in keep}
+            if route == "vector" and (r["embedded"] or r["archive_id"] in chunked):
+                if key not in best_indexed or cand > best_indexed[key]:
+                    best_indexed[key] = cand
+        keep, behind = set(), {}
+        for key, cand in best.items():
+            served = best_indexed.get(key, cand)
+            keep.add(served[2])
+            if served[2] != cand[2]:
+                behind[served[2]] = cand[2]
+        return {r["archive_id"] for r in rows if r["archive_id"] not in keep}, behind
 
     # ---- chunked archive vectors (2026-10-17) ------------------------------------------------------------------
     # One vector per archive embeds only what the embedder reads of the snapshot: for a 512-token model that is the
@@ -211,11 +238,13 @@ class ArchiveStore:
         Shredded archives are excluded — the snapshot survives but the record is gone. Superseded snapshots (an
         older, smaller capture of a session that has a newer one) are excluded unless ``include_superseded``, so a
         session that was captured N times occupies one result, not N.
+        Supersession here is the VECTOR route: a newer capture with no vectors does not hide an indexed one; the indexed
+        one is returned with ``newer_txid`` set (None otherwise), so a caller can say it is not the newest.
         Each archive is scored by its BEST vector: the whole-snapshot vector, or any of its chunk vectors when it
         has them; the preview (``snapshot`` in the result) is the best-matching chunk's text when a chunk won."""
         if not self.has_archive_tables():
             return []
-        skip = set() if include_superseded else self.superseded_ids()
+        skip, behind = (set(), {}) if include_superseded else self._supersession("vector")
         pool = max(k * 3, 15) + len(skip)
         best: dict[int, tuple[float, str | None]] = {}
         for r in self.db.execute(
@@ -248,6 +277,12 @@ class ArchiveStore:
             row["dist"] = dist
             if chunk_text is not None:
                 row["snapshot"] = chunk_text
+            # The session has a newer capture whose vectors are not written yet: this one is served in its place on
+            # the vector route, and says so. ``newer_txid`` is the session's record (text search and listing serve it).
+            row["newer_txid"] = None
+            if aid in behind:
+                n = self.db.execute("SELECT txid FROM archives WHERE archive_id = ?", (behind[aid],)).fetchone()
+                row["newer_txid"] = n[0] if n else None
             out.append(row)
             if len(out) >= k:
                 break
@@ -367,25 +402,32 @@ def chunk_snapshot(text: str, size: int = 1800, overlap: int = 200) -> list[str]
 
 
 def reindex_chunks(astore: "ArchiveStore", embed) -> dict:
-    """Bring the chunk index to the minimal state: every SERVED archive (not shredded, not superseded) has chunk
-    vectors; no superseded or shredded archive keeps any (chunks are derived index data, never the record: the
-    snapshot and the ciphertext stay). ``embed`` is ``list[str] -> list[bytes]``, or None when no embedder is
-    available: the drops still run (they need no embedder, and they are the privacy half), chunking is skipped and
-    counted. Returns counts."""
+    """Bring the chunk index to the minimal state: every SERVED archive (not shredded, the session's record) has chunk
+    vectors; no shredded archive keeps any, and no archive superseded ON THE VECTOR ROUTE keeps any (chunks are
+    derived index data, never the record: the snapshot and the ciphertext stay). ``embed`` is ``list[str] ->
+    list[bytes]``, or None when no embedder is available.
+
+    BUILD BEFORE DROP (2026-12-06): the served archives are chunked first, each one whole in its own transaction; only
+    then are chunks dropped, and only from archives the vector route no longer serves. So an older capture keeps its
+    chunks until the newer one has its own: with no embedder, or when a build fails, nothing a recall is being served
+    from is dropped. Chunks of a shredded archive are dropped regardless (the privacy half needs no embedder).
+    Returns counts."""
     served = {r[0]: r[1] for r in astore.db.execute(
         "SELECT archive_id, snapshot FROM archives WHERE shredded = 0")}
     for aid in astore.superseded_ids():
         served.pop(aid, None)
     have = astore.chunked_archive_ids()
     rep = {"served": len(served), "chunked": 0, "chunks": 0, "dropped_archives": 0, "dropped_chunks": 0,
-           "skipped_no_embedder": 0}
-    for aid in sorted(have - set(served)):                        # superseded or shredded: drop derived chunks
+           "skipped_no_embedder": 0, "failed": 0}
+
+    def drop(aid):
         ids = [r[0] for r in astore.db.execute("SELECT chunk_id FROM archive_chunks WHERE archive_id = ?", (aid,))]
         for cid in ids:
             astore.db.execute("DELETE FROM vec_archive_chunks WHERE rowid = ?", (cid,))
         astore.db.execute("DELETE FROM archive_chunks WHERE archive_id = ?", (aid,))
         rep["dropped_archives"] += 1; rep["dropped_chunks"] += len(ids)
-    astore.db.commit()
+
+    # 1. build: every served archive that lacks chunks
     for aid, snap in sorted(served.items()):
         if aid in have:
             continue
@@ -396,6 +438,18 @@ def reindex_chunks(astore: "ArchiveStore", embed) -> dict:
             rep["skipped_no_embedder"] += 1
             continue
         txid = astore.db.execute("SELECT txid FROM archives WHERE archive_id = ?", (aid,)).fetchone()[0]
-        rep["chunks"] += astore.write_archive_chunks(txid, chunks, embed(chunks))
-        rep["chunked"] += 1
+        try:
+            vecs = embed(chunks)
+            with astore.batch():
+                rep["chunks"] += astore.write_archive_chunks(txid, chunks, vecs)
+            rep["chunked"] += 1
+        except Exception:
+            rep["failed"] += 1                                    # this archive stays unchunked; what served before it stays
+    # 2. drop: shredded leftovers always; superseded ones only where the vector route has moved on
+    live = {r[0] for r in astore.db.execute("SELECT archive_id FROM archives WHERE shredded = 0")}
+    gone = astore.superseded_ids(route="vector")
+    for aid in sorted(astore.chunked_archive_ids()):
+        if aid not in live or aid in gone:
+            drop(aid)
+    astore.db.commit()
     return rep
