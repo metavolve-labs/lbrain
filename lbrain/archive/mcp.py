@@ -51,7 +51,7 @@ def register(mcp) -> None:
                 out.append(f"    txid {r['txid']}  ·  {r['namespace']}  ·  {r['n_bytes']} bytes")
                 if r.get("newer_txid"):
                     out.append(f"    NOT THE NEWEST capture of this session: {r['newer_txid']} is newer and its vectors "
-                               "are not written yet (text search finds it; a reindex completes it)")
+                               "are not written yet (`lbrain retrieve --txid` returns it; the next `lbrain capture` or epoch build writes them)")
                 out.append(f"    {amp.fence(r['snapshot'].strip().replace(chr(10), ' ')[:width])}\n")
             out.append("Fetch a full record: `lbrain retrieve --txid <txid>`")
             return "\n".join(out)

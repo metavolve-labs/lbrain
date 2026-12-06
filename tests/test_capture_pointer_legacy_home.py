@@ -35,11 +35,11 @@ def _cfg(home):
     return SimpleNamespace(db_path=str(Path(home) / "brain.db"), captured_snapshots_root="")
 
 
-def _add_row(home, sid, created, *, shredded=0, snapshot="quokka migration notes about the tuesday release"):
+def _add_row(home, sid, created, *, shredded=0, snapshot="quokka migration notes about the tuesday release", embedded=1):
     con = sqlite3.connect(Path(home) / "brain.db")
-    con.execute("INSERT INTO archives (txid, title, snapshot, tags, n_bytes, created, transport, shredded) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (f"tx-{sid}-{created}", sid, snapshot, json.dumps({"LBrain-SessionId": sid}), 10, created, "local", shredded))
+    con.execute("INSERT INTO archives (txid, title, snapshot, tags, n_bytes, created, transport, shredded, embedded) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (f"tx-{sid}-{created}", sid, snapshot, json.dumps({"LBrain-SessionId": sid}), 10, created, "local", shredded, embedded))
     con.commit(); con.close()
 
 
@@ -176,3 +176,41 @@ def test_a_broken_database_gives_no_line_and_no_error(tmp_path):
     home = tmp_path / "broken"; home.mkdir()
     (home / "brain.db").write_bytes(b"this is not a database")
     assert pointer_lines(home, _cfg(home)) == []
+
+
+def test_a_record_with_no_vector_and_no_chunks_is_not_sent_to_recall(tmp_path):
+    """Recall cannot find a record that has no vector of any kind (a capture cut off while embedding). The line must
+    say so and name the command that does return it. Control: the same row WITH a vector keeps the recall wording."""
+    home = _legacy_captured_home(tmp_path, "h2")
+    _add_row(home, "sess-cutoff-0002", time.time(), embedded=0)
+    _add_row(home, "sess-whole-00003", time.time() - 5, embedded=1)
+    lines = [l for l in pointer_lines(home, _cfg(home)) if l.startswith("captured session")]
+    cut = [l for l in lines if "sess-cut" in l]; whole = [l for l in lines if "sess-who" in l]
+    assert len(cut) == 1 and len(whole) == 1, lines
+    assert "NOT yet found by lbrain recall" in cut[0] and "lbrain retrieve --txid tx-sess-cutoff-0002" in cut[0]
+    assert "use lbrain recall" not in cut[0]
+    assert "use lbrain recall" in whole[0] and "NOT yet found" not in whole[0]
+
+
+def test_end_to_end_the_next_capture_of_another_session_completes_a_record_left_without_vectors(tmp_path):
+    """Through the real command line, on a home with no epochs. A captured session is put in the state a cut-off
+    capture leaves (no vector flag, no chunks); the pointer says recall cannot find it; a capture of ANOTHER session
+    completes it; the pointer then sends a model to recall again."""
+    home = _legacy_captured_home(tmp_path, "h3")
+    con = sqlite3.connect(Path(home) / "brain.db")
+    aid, = con.execute("SELECT archive_id FROM archives").fetchone()
+    con.execute("DELETE FROM archive_chunks WHERE archive_id = ?", (aid,))
+    con.execute("UPDATE archives SET embedded = 0 WHERE archive_id = ?", (aid,)); con.commit(); con.close()
+    line = [l for l in pointer_lines(home, _cfg(home)) if "sess-quo" in l]
+    assert len(line) == 1 and "NOT yet found by lbrain recall" in line[0]
+    other = tmp_path / "other.jsonl"
+    other.write_text("\n".join(json.dumps({"type": "user", "timestamp": f"2026-11-19T10:{i:02d}:00Z",
+                     "message": {"content": f"A different session, turn {i}, about the bilby audit."}}) for i in range(30)) + "\n")
+    out = _run(tmp_path, home, "capture", "--from-file", str(other), "--session-id", "sess-bilby-0002")
+    assert "wrote the vectors of 1 earlier capture(s)" in out.stdout, out.stdout + out.stderr
+    con = sqlite3.connect(Path(home) / "brain.db")
+    assert con.execute("SELECT embedded FROM archives WHERE archive_id = ?", (aid,)).fetchone()[0] == 1
+    assert con.execute("SELECT COUNT(*) FROM archive_chunks WHERE archive_id = ?", (aid,)).fetchone()[0] >= 1
+    con.close()
+    line = [l for l in pointer_lines(home, _cfg(home)) if "sess-quo" in l]
+    assert len(line) == 1 and "use lbrain recall" in line[0] and "NOT yet found" not in line[0]

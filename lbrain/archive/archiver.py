@@ -520,7 +520,7 @@ class ArchiveResult:
     transport: str
     source_hash: str = ""
     skipped: bool = False  # True when idempotent capture found this content already archived
-    # What of the record is actually searchable by vector (2026-12-06). A capture is stored and text-searchable either
+    # What of the record is actually searchable by vector (2026-12-06). A capture is stored (listed, retrievable) either
     # way; these say whether its whole-snapshot vector and its chunk vectors were written. None = not known (a skip).
     whole_vector: bool | None = None
     chunk_vectors: int | None = None
@@ -599,7 +599,8 @@ class Archiver:
 
         # 1. THE RECORD FIRST: payload, key, row and text index are committed before anything slow. A process that dies
         #    while embedding (seconds, for a local model; a harness cancelling its SessionEnd hook is enough) leaves a
-        #    record that text search finds and a reindex completes. A session with one capture loses nothing.
+        #    record that is listed and retrievable, and whose vectors a later capture or epoch build writes
+        #    (complete_pending). A session with one capture loses nothing.
         self.astore.insert_archive(
             txid=txid,
             namespace=namespace,
@@ -649,6 +650,46 @@ class Archiver:
             source_hash=src_hash, skipped=False,
             whole_vector=wrote_whole, chunk_vectors=wrote_chunks, degraded="; ".join(why),
         )
+
+    def complete_pending(self, limit: int = 3) -> dict:
+        """Write the missing vectors of served records: first those with NONE (no whole vector and no chunks: a capture
+        whose embedding was cut off, or one made with no embedder), then those with a whole vector but no chunks (a
+        capture reported as degraded). Newest first within each, at most ``limit`` records per call, each record whole
+        in its own transaction; a failure is counted and never raised. On a home with no epochs nothing else ever runs
+        a reindex, so the capture command calls this: an ordinary event completes what an earlier one left.
+        Returns {"completed", "failed", "pending"} (pending = records still missing vectors after this call)."""
+        from .storage import chunk_snapshot
+        rep = {"completed": 0, "failed": 0, "pending": 0}
+        try:
+            skip = self.astore.superseded_ids()
+            chunked = self.astore.chunked_archive_ids()
+            rows = [r for r in self.astore.db.execute(
+                "SELECT archive_id, txid, snapshot, embedded FROM archives WHERE shredded = 0 AND snapshot != '' "
+                "ORDER BY embedded ASC, created DESC, archive_id DESC").fetchall()
+                if r["archive_id"] not in skip and r["archive_id"] not in chunked]
+        except sqlite3.Error:
+            return rep
+        todo = []
+        for r in rows:
+            chunks = chunk_snapshot(r["snapshot"])
+            if not r["embedded"] or chunks:
+                todo.append((r, chunks))
+        rep["pending"] = len(todo)
+        if self.embedder is None:
+            return rep
+        for r, chunks in todo[:max(0, int(limit))]:
+            try:
+                whole = None if r["embedded"] else self.embedder.embed_one(r["snapshot"])
+                vecs = self.embedder.embed(chunks) if chunks else []
+                with self.astore.batch():
+                    if whole is not None:
+                        self.astore.write_archive_embedding(r["txid"], whole)
+                    if chunks:
+                        self.astore.write_archive_chunks(r["txid"], chunks, vecs)
+                rep["completed"] += 1; rep["pending"] -= 1
+            except Exception:
+                rep["failed"] += 1
+        return rep
 
     def _optional(self, write, what: str, why: list) -> bool:
         """Run one optional index write inside a savepoint. On ANY ordinary error the WHOLE of that write is rolled back

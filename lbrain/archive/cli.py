@@ -233,24 +233,39 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
             embedder = None
     # Force the local store unless --remote, so hook-driven capture never spends AR.
     transport = None if remote else LocalTransport(CONFIG_DIR / "archive")
+    pending = {"completed": 0, "failed": 0, "pending": 0}
     try:
-        res = Archiver(cfg, store, embedder, transport=transport).archive(
+        archiver = Archiver(cfg, store, embedder, transport=transport)
+        res = archiver.archive(
             payload, title=label, passphrase=passphrase, namespace=namespace,
             extra_tags={"LBrain-SessionId": session_id} if session_id else None,
             skip_if_exists=True, force_extractive=not llm_snapshot,
         )
+        # This home has no epochs, so no build ever reindexes it: every capture (an "already captured" one too) writes
+        # the vectors of a few records an earlier, cut-off capture left without any. Never fatal to the capture.
+        try:
+            pending = archiver.complete_pending()
+        except Exception:
+            pass
     finally:
         if embedder:
             embedder.close()
         store.close()
 
+    if pending["completed"] and not quiet:
+        click.echo(f"· wrote the vectors of {pending['completed']} earlier capture(s) that had none")
+    if pending["failed"] or (pending["pending"] and not pending["completed"] and not quiet):
+        click.echo(f"! {pending['pending']} stored capture(s) still have no vectors and are not found by `lbrain recall` "
+                   f"({pending['failed']} attempt(s) failed now); the next `lbrain capture` tries again", err=True)
     if res.skipped:
         click.echo(f"· already captured: {label} ({res.txid[:16]}…)")
         click.echo(f"LBRAIN-TXID {res.txid}")   # machine line, own line, last: the only thing the epoch sweep parses (CSO P-A/X7)
         return
     if getattr(res, "degraded", ""):
         # said even under --quiet: a capture that is stored but not fully vector-searchable is not the same as a capture
-        click.echo(f"! captured WITHOUT all of its vectors ({res.degraded}); the text is stored and text-searchable", err=True)
+        click.echo(f"! captured WITHOUT all of its vectors ({res.degraded}); the record is stored: `lbrain archives` lists it and "
+                   "`lbrain retrieve --txid` returns it. `lbrain recall` finds it only by the vectors that were written; the next "
+                   "`lbrain capture` attempts the missing ones", err=True)
     if quiet:
         click.echo(f"✓ captured {label} → {res.transport}:{res.txid[:16]}… ({res.n_bytes}B)")
     else:
@@ -289,7 +304,7 @@ def recall(query, k, namespace, chars):
         click.echo(f"      txid {r['txid']}  ·  {when}  ·  {r['namespace']}  ·  {r['n_bytes']} bytes")
         if r.get("newer_txid"):
             click.echo(f"      NOT THE NEWEST capture of this session: {r['newer_txid']} is newer and its vectors are not "
-                       "written yet (text search finds it; a reindex completes it)")
+                       "written yet (`lbrain retrieve --txid` returns it; the next `lbrain capture` or epoch build writes them)")
         preview = r["snapshot"].strip().replace("\n", " ")[:width]
         click.echo(f"      {preview}\n")
     click.echo(f"  → full record: lbrain retrieve --txid <txid>")

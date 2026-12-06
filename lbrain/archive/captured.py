@@ -506,7 +506,7 @@ def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGA
     try:
         if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
             return []
-        rows = con.execute("SELECT archive_id, txid, tags, created FROM archives "
+        rows = con.execute("SELECT archive_id, txid, tags, created, embedded FROM archives "
                            "WHERE shredded = 0 AND created >= ? AND tags LIKE '%LBrain-SessionId%' "
                            "ORDER BY created DESC, archive_id DESC LIMIT ?",
                            (floor.timestamp(), LEGACY_POINTER_SCAN)).fetchall()
@@ -531,6 +531,13 @@ def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGA
             snap = con.execute("SELECT snapshot FROM archives WHERE archive_id = ?", (r["archive_id"],)).fetchone()
             terms = top_terms(redact_secrets((snap["snapshot"] if snap else "") or ""), 5, fts_db=db)
             more = f" (+{len(group) - 1} earlier capture(s) of this session)" if len(group) > 1 else ""
+            if not n_arch and not r["embedded"]:
+                # no vector of any kind: recall cannot find this record, so the line must not send a model to recall
+                lines.append(redact_secrets(
+                    f"captured session {_short(sid)} ({_when(at)}): stored, 0 chunks and no vector, NOT yet found by "
+                    f"lbrain recall (the next lbrain capture writes its vectors); read it whole: "
+                    f"lbrain retrieve --txid {r['txid']}" + more))
+                continue
             lines.append(redact_secrets(
                 f"captured session {_short(sid)} ({_when(at)}): {n_arch} chunks, deep recall only: use lbrain recall; "
                 "ask recall about: " + (", ".join(terms) if terms else "(no terms: empty snapshot)") + more))

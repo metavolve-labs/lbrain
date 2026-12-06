@@ -343,3 +343,80 @@ def test_the_capture_command_prints_the_degraded_line_under_quiet(tmp_path, monk
     assert "captured WITHOUT all of its vectors" in err and "the embedder failed" in err
     assert "✓ captured sess-cli-1" in r.output and "LBRAIN-TXID " in r.output      # the machine line is still last and intact
     assert r.output.strip().splitlines()[-1].startswith("LBRAIN-TXID ")
+
+
+# ---- round 4 (CSO 2026-12-06T22:26Z): on a home with no epochs nothing runs a reindex, so a capture completes ----------
+def _other(tmp_path, st, embedder):
+    a = _archiver(tmp_path, st, embedder)
+    a.archive(b"user: an unrelated session about the bilby audit\n" * 30, title="sess-2", passphrase="p" * 16,
+              extra_tags={"LBrain-SessionId": "sess-2"}, skip_if_exists=True, force_extractive=True)
+    return a
+
+
+def test_a_cut_off_sole_capture_gets_its_vectors_at_the_next_capture_of_any_session(tmp_path):
+    st, con = _store(tmp_path)
+    with pytest.raises(SystemExit):
+        _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 30, die=True)
+    con.rollback()
+    first = con.execute("SELECT txid FROM archives").fetchone()[0]
+    a = _other(tmp_path, st, _Embedder())
+    rep = a.complete_pending()
+    assert rep == {"completed": 1, "failed": 0, "pending": 0}
+    n, v = _counts(con, _id(con, first)); assert n >= 1 and n == v
+    assert first in [h["txid"] for h in ArchiveStore(con, DIM).search_archives(QVEC, k=5)]     # vector recall finds it now
+
+
+def test_control_without_the_completing_step_vector_recall_never_finds_it(tmp_path):
+    st, con = _store(tmp_path)
+    with pytest.raises(SystemExit):
+        _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 30, die=True)
+    con.rollback()
+    first = con.execute("SELECT txid FROM archives").fetchone()[0]
+    _other(tmp_path, st, _Embedder())                            # another session captured, no completing step
+    assert _counts(con, _id(con, first)) == (0, 0)
+    assert first not in [h["txid"] for h in ArchiveStore(con, DIM).search_archives(QVEC, k=5)]
+
+
+def test_completing_is_bounded_newest_first_and_a_failure_is_counted_not_raised(tmp_path):
+    st, con = _store(tmp_path)
+    a = _archiver(tmp_path, st, None)                            # five sessions captured with no embedder
+    for i in range(5):
+        a.archive((f"user: session {i} about the wallaby ledger\n" * 30).encode(), title=f"s{i}", passphrase="p" * 16,
+                  extra_tags={"LBrain-SessionId": f"s{i}"}, force_extractive=True)
+    assert a.complete_pending() == {"completed": 0, "failed": 0, "pending": 5}     # no embedder: counted, nothing tried
+    b = _archiver(tmp_path, st, _Embedder())
+    assert b.complete_pending(limit=3) == {"completed": 3, "failed": 0, "pending": 2}
+    done = [r["title"] for r in con.execute("SELECT title FROM archives WHERE embedded = 1 ORDER BY created")]
+    assert done == ["s2", "s3", "s4"]                            # the newest three
+    class _Bad(_Embedder):
+        def embed(self, texts): raise RuntimeError("model unavailable")
+    c = _archiver(tmp_path, st, _Bad())
+    assert c.complete_pending() == {"completed": 0, "failed": 2, "pending": 2}
+    assert con.execute("SELECT COUNT(*) FROM archives WHERE embedded = 1").fetchone()[0] == 3   # no whole vector written alone
+
+
+def test_completing_gives_chunks_to_a_record_that_has_only_its_whole_vector(tmp_path):
+    st, con = _store(tmp_path)
+    class _NoChunks(_Embedder):
+        def embed(self, texts): raise RuntimeError("model unavailable")
+    res = _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 30, archiver=_archiver(tmp_path, st, _NoChunks()))
+    assert res.whole_vector is True and res.chunk_vectors == 0
+    assert _archiver(tmp_path, st, _Embedder()).complete_pending() == {"completed": 1, "failed": 0, "pending": 0}
+    n, v = _counts(con, _id(con, res.txid)); assert n >= 1 and n == v
+
+
+def test_completing_never_touches_a_superseded_or_shredded_record(tmp_path):
+    st, con, first, second = _first_then_killed_second(tmp_path)
+    con.execute("UPDATE archives SET shredded = 1 WHERE txid = ?", (second,)); con.commit()
+    assert _archiver(tmp_path, st, _Embedder()).complete_pending()["completed"] == 0
+    assert _counts(con, _id(con, second)) == (0, 0)
+
+
+def test_the_capture_command_runs_the_completing_step_and_its_words_name_real_commands():
+    import inspect
+    from lbrain.archive import cli, mcp
+    src = inspect.getsource(cli) + inspect.getsource(mcp)
+    assert "complete_pending()" in inspect.getsource(cli.capture.callback)
+    assert "text-searchable" not in src and "text search finds" not in src
+    for cmd in ("archives", "retrieve", "recall", "capture"):    # every command the new words name exists
+        assert any(getattr(c, "name", "") == cmd for c in vars(cli).values()), cmd
