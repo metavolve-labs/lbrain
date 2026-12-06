@@ -254,7 +254,11 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
 
     if pending["completed"] and not quiet:
         click.echo(f"· wrote the vectors of {pending['completed']} earlier capture(s) that had none")
-    if pending["failed"] or (pending["pending"] and not pending["completed"] and not quiet):
+    if pending.get("no_embedder"):
+        if pending["pending"] and not quiet:
+            click.echo(f"! {pending['pending']} stored capture(s) have no chunk vectors and no embedder is installed, so "
+                       "`lbrain recall` cannot find them; `lbrain retrieve --txid` returns each", err=True)
+    elif pending["failed"] or (pending["pending"] and not pending["completed"] and not quiet):
         click.echo(f"! {pending['pending']} stored capture(s) still have no vectors and are not found by `lbrain recall` "
                    f"({pending['failed']} attempt(s) failed now); the next `lbrain capture` tries again", err=True)
     if res.skipped:

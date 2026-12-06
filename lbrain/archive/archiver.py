@@ -682,14 +682,17 @@ class Archiver:
                 if r["archive_id"] not in skip and r["archive_id"] not in chunked]
         except sqlite3.Error:
             return rep
+        if self.embedder is None:
+            # nothing can be written, so nothing is chunked just to be counted: every unchunked served record is pending
+            rep["pending"] = len(rows)
+            rep["no_embedder"] = True
+            return rep
         todo = []
         for r in rows:
             chunks = chunk_snapshot(r["snapshot"])
             if not r["embedded"] or chunks:
                 todo.append((r, chunks))
         rep["pending"] = len(todo)
-        if self.embedder is None:
-            return rep
         for r, chunks in todo[:max(0, int(limit))]:
             try:
                 whole = None if r["embedded"] else self.embedder.embed_one(r["snapshot"])

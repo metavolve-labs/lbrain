@@ -383,7 +383,14 @@ def test_completing_is_bounded_newest_first_and_a_failure_is_counted_not_raised(
     for i in range(5):
         a.archive((f"user: session {i} about the wallaby ledger\n" * 30).encode(), title=f"s{i}", passphrase="p" * 16,
                   extra_tags={"LBrain-SessionId": f"s{i}"}, force_extractive=True)
-    assert a.complete_pending() == {"completed": 0, "failed": 0, "pending": 5}     # no embedder: counted, nothing tried
+    import lbrain.archive.storage as _st
+    real, calls = _st.chunk_snapshot, []
+    _st.chunk_snapshot = lambda *a_, **k_: calls.append(1) or real(*a_, **k_)
+    try:                                                         # no embedder: counted WITHOUT chunking, and said so
+        assert a.complete_pending() == {"completed": 0, "failed": 0, "pending": 5, "no_embedder": True}
+    finally:
+        _st.chunk_snapshot = real
+    assert calls == []
     b = _archiver(tmp_path, st, _Embedder())
     assert b.complete_pending(limit=3) == {"completed": 3, "failed": 0, "pending": 2}
     done = [r["title"] for r in con.execute("SELECT title FROM archives WHERE embedded = 1 ORDER BY created")]
