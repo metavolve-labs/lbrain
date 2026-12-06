@@ -149,7 +149,27 @@ def test_the_scan_is_bounded_snapshots_are_not_read_for_unlisted_rows(tmp_path, 
     for i in range(6):
         _add_row(home, f"s{i:03d}-session", now + 10 + i)
     lines = pointer_lines(home, _cfg(home), now=datetime.now(timezone.utc) + timedelta(minutes=5))
-    assert len(lines) == 3 and "s005-ses" in lines[-1] and "s003-ses" in lines[0]      # the three newest rows only
+    assert len(lines) == 4 and "s005-ses" in lines[-2] and "s003-ses" in lines[0]      # the three newest rows only
+    assert lines[-1] == "(only the 3 newest capture records in this window were examined; older captures may exist: lbrain archives)"
+
+
+def test_below_the_allowance_there_is_no_examined_notice(tmp_path):
+    home = _legacy_captured_home(tmp_path)
+    lines = pointer_lines(home, _cfg(home))
+    assert len(lines) == 1 and "examined" not in lines[0]
+
+
+def test_ordinary_archives_newer_than_a_capture_do_not_hide_it(tmp_path):
+    """CVO 2026-12-06: with the row allowance applied to every archive row, a tagged capture followed by more newer
+    ordinary archives than the allowance gave no line and no sign that the read had stopped."""
+    from lbrain.archive.captured import LEGACY_POINTER_SCAN
+    home = _legacy_captured_home(tmp_path)
+    con = sqlite3.connect(home / "brain.db"); now = time.time()
+    con.executemany("INSERT INTO archives (txid, title, snapshot, tags, n_bytes, created, transport) VALUES (?,?,?,?,?,?,?)",
+                    [(f"tx-ord-{i}", "ordinary", "zebra okapi", "{}", 1, now + 1 + i * 0.001, "local") for i in range(LEGACY_POINTER_SCAN + 1)])
+    con.commit(); con.close()
+    lines = pointer_lines(home, _cfg(home), now=datetime.now(timezone.utc) + timedelta(minutes=1))
+    assert len(lines) == 1 and "sess-quo" in lines[0] and "zebra" not in lines[0]
 
 
 def test_a_broken_database_gives_no_line_and_no_error(tmp_path):

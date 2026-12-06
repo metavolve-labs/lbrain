@@ -468,7 +468,7 @@ def _when(captured_at: str) -> str:
 
 
 LEGACY_POINTER_MAX = 20          # sessions listed
-LEGACY_POINTER_SCAN = 500        # archive rows read (metadata only) before the list is cut; snapshots are read per listed row
+LEGACY_POINTER_SCAN = 500        # session-capture rows returned (metadata only); snapshots are read per listed row
 
 
 def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGACY_POINTER_MAX) -> list[str]:
@@ -479,8 +479,12 @@ def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGA
       capture hook) writes. An ordinary ``lbrain archive`` record is not a captured session and is never listed; a
       capture made without a session id carries no such tag and is not listed either (no inference from a title);
     - only rows not shredded and created since ``floor``; the newest capture per session, at most ``limit`` sessions;
-    - work is bounded too: at most ``LEGACY_POINTER_SCAN`` newest rows are read, without their snapshots; a snapshot
-      is read only for a listed row;
+    - what is and is not bounded: the query asks only for rows whose tags mention the session tag, so ordinary archive
+      records do not use up the allowance; at most ``LEGACY_POINTER_SCAN`` such rows are RETURNED, without their
+      snapshots, and a snapshot is read only for a listed row. When that allowance is reached the last line says so:
+      "nothing eligible" and "not examined further" are different answers. This bounds what is returned and held in
+      memory. It does NOT bound the database's own work: ``archives`` has no index on ``created``, so the query is a
+      table scan and a sort; snapshot size and term scoring have no time bound here either;
     - any database problem means no lines, never an error: a session start must not break on the pointer."""
     from ..identity import redact_secrets
 
@@ -503,7 +507,8 @@ def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGA
         if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
             return []
         rows = con.execute("SELECT archive_id, txid, tags, created FROM archives "
-                           "WHERE shredded = 0 AND created >= ? ORDER BY created DESC, archive_id DESC LIMIT ?",
+                           "WHERE shredded = 0 AND created >= ? AND tags LIKE '%LBrain-SessionId%' "
+                           "ORDER BY created DESC, archive_id DESC LIMIT ?",
                            (floor.timestamp(), LEGACY_POINTER_SCAN)).fetchall()
         has_chunks = bool(con.execute("SELECT 1 FROM sqlite_master WHERE name='archive_chunks'").fetchone())
         by_session: dict[str, list] = {}
@@ -531,6 +536,9 @@ def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGA
                 "ask recall about: " + (", ".join(terms) if terms else "(no terms: empty snapshot)") + more))
         if len(newest) > limit:
             lines.append(f"({len(newest) - limit} more captured session(s) in this window are not listed)")
+        if len(rows) >= LEGACY_POINTER_SCAN:
+            lines.append(f"(only the {LEGACY_POINTER_SCAN} newest capture records in this window were examined; "
+                         "older captures may exist: lbrain archives)")
         return lines
     except sqlite3.Error:
         return []
