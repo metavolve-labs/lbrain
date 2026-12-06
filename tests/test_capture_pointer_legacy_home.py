@@ -121,6 +121,37 @@ def test_a_secret_in_a_snapshot_is_never_printed(tmp_path):
     assert len(lines) == 2 and all(PLANTED not in l for l in lines)
 
 
+def test_an_ordinary_archive_record_is_never_listed_as_a_captured_session(tmp_path):
+    """CVO 2026-12-06: the first version listed every archive row, so an ordinary `lbrain archive` record was announced
+    at session start as a captured session, with its snapshot terms. Only a row tagged with a session id is a capture."""
+    home = _legacy_captured_home(tmp_path)
+    con = sqlite3.connect(home / "brain.db")
+    for i, tags in enumerate(("{}", json.dumps({"LBrain-Title": "ordinary-reference"}), "not json", json.dumps({"LBrain-SessionId": ""}))):
+        con.execute("INSERT INTO archives (txid, title, snapshot, tags, n_bytes, created, transport) VALUES (?,?,?,?,?,?,?)",
+                    (f"tx-ordinary-{i}", "ordinary-reference", "zebra giraffe okapi reference material", tags, 10, time.time() + 5 + i, "local"))
+    con.commit(); con.close()
+    lines = pointer_lines(home, _cfg(home), now=datetime.now(timezone.utc) + timedelta(minutes=1))
+    assert len(lines) == 1 and "sess-quo" in lines[0]                 # the tagged capture, and only it
+    assert not any("ordinary" in l or "zebra" in l or "okapi" in l for l in lines)
+
+
+def test_only_untagged_rows_means_no_line_at_all(tmp_path):
+    home = _legacy_captured_home(tmp_path)
+    con = sqlite3.connect(home / "brain.db"); con.execute("UPDATE archives SET tags = '{}'"); con.commit(); con.close()
+    assert pointer_lines(home, _cfg(home)) == []
+
+
+def test_the_scan_is_bounded_snapshots_are_not_read_for_unlisted_rows(tmp_path, monkeypatch):
+    from lbrain.archive import captured
+    home = _legacy_captured_home(tmp_path)
+    monkeypatch.setattr(captured, "LEGACY_POINTER_SCAN", 3)
+    now = time.time()
+    for i in range(6):
+        _add_row(home, f"s{i:03d}-session", now + 10 + i)
+    lines = pointer_lines(home, _cfg(home), now=datetime.now(timezone.utc) + timedelta(minutes=5))
+    assert len(lines) == 3 and "s005-ses" in lines[-1] and "s003-ses" in lines[0]      # the three newest rows only
+
+
 def test_a_broken_database_gives_no_line_and_no_error(tmp_path):
     home = tmp_path / "broken"; home.mkdir()
     (home / "brain.db").write_bytes(b"this is not a database")

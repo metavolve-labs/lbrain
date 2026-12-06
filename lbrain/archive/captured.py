@@ -467,14 +467,20 @@ def _when(captured_at: str) -> str:
     return captured_at.replace("T", " ")[:16] + "Z" if captured_at else "time unknown"
 
 
-LEGACY_POINTER_MAX = 20
+LEGACY_POINTER_MAX = 20          # sessions listed
+LEGACY_POINTER_SCAN = 500        # archive rows read (metadata only) before the list is cut; snapshots are read per listed row
 
 
 def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGACY_POINTER_MAX) -> list[str]:
-    """Pointer lines for a home with NO epochs, read from its own ``archives`` table. Bounded and read-only:
+    """Pointer lines for a home with NO epochs, read from its own ``archives`` table. Read-only:
     - only when the home is not epoch-managed (an epoch home keeps the spool path above, unchanged);
     - only a database that lies inside ``home`` (a config pointing elsewhere gets no line, as before);
+    - only SESSION CAPTURES: a row whose tags carry ``LBrain-SessionId``, the tag ``lbrain capture --session-id`` (the
+      capture hook) writes. An ordinary ``lbrain archive`` record is not a captured session and is never listed; a
+      capture made without a session id carries no such tag and is not listed either (no inference from a title);
     - only rows not shredded and created since ``floor``; the newest capture per session, at most ``limit`` sessions;
+    - work is bounded too: at most ``LEGACY_POINTER_SCAN`` newest rows are read, without their snapshots; a snapshot
+      is read only for a listed row;
     - any database problem means no lines, never an error: a session start must not break on the pointer."""
     from ..identity import redact_secrets
 
@@ -496,9 +502,9 @@ def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGA
     try:
         if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
             return []
-        rows = con.execute("SELECT archive_id, txid, title, snapshot, tags, created FROM archives "
-                           "WHERE shredded = 0 AND created >= ? ORDER BY created DESC, archive_id DESC",
-                           (floor.timestamp(),)).fetchall()
+        rows = con.execute("SELECT archive_id, txid, tags, created FROM archives "
+                           "WHERE shredded = 0 AND created >= ? ORDER BY created DESC, archive_id DESC LIMIT ?",
+                           (floor.timestamp(), LEGACY_POINTER_SCAN)).fetchall()
         has_chunks = bool(con.execute("SELECT 1 FROM sqlite_master WHERE name='archive_chunks'").fetchone())
         by_session: dict[str, list] = {}
         for r in rows:
@@ -506,7 +512,9 @@ def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGA
                 tags = json.loads(r["tags"] or "{}")
             except ValueError:
                 tags = {}
-            sid = str((tags.get("LBrain-SessionId") if isinstance(tags, dict) else "") or r["title"] or r["txid"])
+            sid = str(tags.get("LBrain-SessionId") or "") if isinstance(tags, dict) else ""
+            if not sid:
+                continue                                     # not a session capture: never listed
             by_session.setdefault(sid, []).append(r)
         newest = sorted(by_session.items(), key=lambda kv: kv[1][0]["created"], reverse=True)
         lines = []
@@ -515,7 +523,8 @@ def _legacy_pointer_lines(home: Path, cfg, floor: datetime, *, limit: int = LEGA
             n_arch = (con.execute("SELECT COUNT(*) FROM archive_chunks WHERE archive_id = ?",
                                   (r["archive_id"],)).fetchone()[0] if has_chunks else 0)
             at = datetime.fromtimestamp(float(r["created"]), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            terms = top_terms(redact_secrets(r["snapshot"] or ""), 5, fts_db=db)
+            snap = con.execute("SELECT snapshot FROM archives WHERE archive_id = ?", (r["archive_id"],)).fetchone()
+            terms = top_terms(redact_secrets((snap["snapshot"] if snap else "") or ""), 5, fts_db=db)
             more = f" (+{len(group) - 1} earlier capture(s) of this session)" if len(group) > 1 else ""
             lines.append(redact_secrets(
                 f"captured session {_short(sid)} ({_when(at)}): {n_arch} chunks, deep recall only: use lbrain recall; "
