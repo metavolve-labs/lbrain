@@ -8,6 +8,7 @@ own tables lazily the first time the archive layer is used.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 
@@ -75,6 +76,30 @@ class ArchiveStore:
             (source_hash,),
         ).fetchone()
 
+    # ---- one capture, one transaction (2026-12-06) -----------------------------------------------------------
+    # A capture writes a row, its whole-snapshot vector and its chunk vectors. Each used to commit by itself, so a
+    # process that died between them left a row with no vector and no chunks, and the supersession rule (largest
+    # snapshot of a session wins) then served that half-written row instead of the complete earlier one.
+    _in_batch = False
+
+    def _commit(self) -> None:
+        if not self._in_batch:
+            self.db.commit()
+
+    @contextlib.contextmanager
+    def batch(self):
+        """Hold insert_archive / write_archive_embedding / write_archive_chunks in ONE transaction: all of it commits
+        at the end, or none of it does."""
+        self._in_batch = True
+        try:
+            yield
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        finally:
+            self._in_batch = False
+
     def insert_archive(self, *, txid, namespace, title, snapshot, tags, n_bytes,
                        created, transport, snapshot_txid="", source_hash="") -> int:
         """Mirror a permanent archive's snapshot into the index (the card-catalog
@@ -95,7 +120,7 @@ class ArchiveStore:
             "((SELECT archive_id FROM archives WHERE txid = ?), ?, ?, ?)",
             (txid, snapshot, title, txid),
         )
-        self.db.commit()
+        self._commit()
         return cur.lastrowid or self.db.execute(
             "SELECT archive_id FROM archives WHERE txid = ?", (txid,)
         ).fetchone()["archive_id"]
@@ -110,7 +135,7 @@ class ArchiveStore:
         self.db.execute("DELETE FROM vec_archives WHERE rowid = ?", (aid,))
         self.db.execute("INSERT INTO vec_archives (rowid, embedding) VALUES (?, ?)", (aid, blob))
         self.db.execute("UPDATE archives SET embedded = 1 WHERE archive_id = ?", (aid,))
-        self.db.commit()
+        self._commit()
 
     def superseded_ids(self) -> set[int]:
         """Archive rows superseded by a NEWER snapshot of the same session, not shredded, same namespace.
@@ -177,7 +202,7 @@ class ArchiveStore:
         for i, (t, b) in enumerate(zip(texts, blobs)):
             cur = self.db.execute("INSERT INTO archive_chunks (archive_id, ord, text) VALUES (?, ?, ?)", (aid, i, t))
             self.db.execute("INSERT INTO vec_archive_chunks (rowid, embedding) VALUES (?, ?)", (cur.lastrowid, b))
-        self.db.commit()
+        self._commit()
         return len(texts)
 
     def search_archives(self, q_vec: bytes, k: int = 5, namespace: str | None = None,

@@ -24,6 +24,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sqlite3
 import sys
 import time
 from dataclasses import dataclass
@@ -570,6 +571,24 @@ class Archiver:
                     transport=existing["transport"], source_hash=src_hash, skipped=True,
                 )
 
+        # 2026-12-06: everything slow happens BEFORE anything is stored. The snapshot and its vectors used to be made
+        # after the payload was put and the row committed; a process that died while embedding (seconds, for a local
+        # model; a harness cancelling its SessionEnd hook is enough) left a row with no vector and no chunks.
+        text = _decode_text(payload)
+        snapshot = make_snapshot(text, self.cfg, model=snapshot_model, force_extractive=force_extractive)
+        whole_vec, chunks, chunk_vecs = None, [], []
+        if self.embedder is not None:
+            try:
+                whole_vec = self.embedder.embed_one(snapshot)
+            except Exception:
+                whole_vec = None  # embedding is best-effort; snapshot is still FTS-searchable
+            try:
+                from .storage import chunk_snapshot
+                chunks = chunk_snapshot(snapshot)
+                chunk_vecs = self.embedder.embed(chunks) if chunks else []
+            except Exception:
+                chunks, chunk_vecs = [], []  # chunk vectors are best-effort too; the whole-snapshot vector still serves
+
         payload_env, key_env = crypto.encrypt(payload, passphrase)
 
         tags = {
@@ -588,32 +607,29 @@ class Archiver:
         self.keystore.put(txid, key_env)
         self._check_float(txid)
 
-        text = _decode_text(payload)
-        snapshot = make_snapshot(text, self.cfg, model=snapshot_model, force_extractive=force_extractive)
-
-        self.astore.insert_archive(
-            txid=txid,
-            namespace=namespace,
-            title=title,
-            snapshot=snapshot,
-            tags=tags,
-            n_bytes=len(payload),
-            created=time.time(),
-            transport=self.transport.name,
-            source_hash=src_hash,
-        )
-        if self.embedder is not None:
-            try:
-                self.astore.write_archive_embedding(txid, self.embedder.embed_one(snapshot))
-            except Exception:
-                pass  # embedding is best-effort; snapshot is still FTS-searchable
-            try:
-                from .storage import chunk_snapshot
-                chunks = chunk_snapshot(snapshot)
-                if chunks:
-                    self.astore.write_archive_chunks(txid, chunks, self.embedder.embed(chunks))
-            except Exception:
-                pass  # chunk vectors are best-effort too; the whole-snapshot vector still serves
+        # The row, its vector and its chunks: one transaction. All of it is visible, or none of it.
+        with self.astore.batch():
+            self.astore.insert_archive(
+                txid=txid,
+                namespace=namespace,
+                title=title,
+                snapshot=snapshot,
+                tags=tags,
+                n_bytes=len(payload),
+                created=time.time(),
+                transport=self.transport.name,
+                source_hash=src_hash,
+            )
+            if whole_vec is not None:
+                try:
+                    self.astore.write_archive_embedding(txid, whole_vec)
+                except sqlite3.Error:
+                    pass
+            if chunks and len(chunks) == len(chunk_vecs):
+                try:
+                    self.astore.write_archive_chunks(txid, chunks, chunk_vecs)
+                except sqlite3.Error:
+                    pass
 
         return ArchiveResult(
             txid=txid, namespace=namespace, title=title, n_bytes=len(payload),
