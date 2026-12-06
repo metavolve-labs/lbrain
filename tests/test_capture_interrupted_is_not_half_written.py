@@ -75,31 +75,152 @@ def test_a_complete_capture_has_its_row_vector_and_chunks(tmp_path):
     assert embedded == 1 and n_chunks >= 1
 
 
-def test_a_capture_killed_while_embedding_leaves_no_row_and_does_not_displace_the_complete_one(tmp_path):
+def _fts(con, word):
+    return [r[0] for r in con.execute("SELECT txid FROM fts_archives WHERE fts_archives MATCH ?", (word,)).fetchall()]
+
+
+def _id(con, txid):
+    return con.execute("SELECT archive_id FROM archives WHERE txid = ?", (txid,)).fetchone()[0]
+
+
+QVEC = _Embedder()._v()
+# The same session, grown. The new line leads because the extractive snapshot keeps the opening of the text.
+SECOND = "user: and the numbat rollout on friday\n" * 31 + "user: ship the quokka migration on tuesday\n" * 30
+
+
+# ---- version 3 (CSO 2026-12-06T21:13Z): the record first; the vectors second and whole; supersession per route -------
+def test_a_sole_capture_killed_while_embedding_is_still_stored_and_found_by_text(tmp_path):
+    """A headless session with no compaction has ONE capture, the session-end one the harness cancels. It must not be
+    lost: the row, the text index and the payload are there; only its vectors wait."""
     st, con = _store(tmp_path)
-    _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 30)
-    before = _rows(con)
     with pytest.raises(SystemExit):
-        _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 60, die=True)   # the same session, grown
+        _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 30, die=True)
     con.rollback()                                               # what a dead process leaves: nothing uncommitted
-    assert _rows(con) == before                                  # no half-written second row
-    assert ArchiveStore(con, DIM).superseded_ids() == set()      # the complete capture is still the one served
+    other = sqlite3.connect(tmp_path / "brain.db")               # and what another process then sees
+    assert other.execute("SELECT COUNT(*), SUM(embedded) FROM archives").fetchone() == (1, 0)
+    txid = other.execute("SELECT txid FROM archives").fetchone()[0]
+    assert [r[0] for r in other.execute("SELECT txid FROM fts_archives WHERE fts_archives MATCH 'quokka'")] == [txid]
+    other.close()
+    assert (tmp_path / "archive" / f"{txid}.bin").exists()       # the payload a later `retrieve` returns
+    assert _rows(con)[0][2:] == (0, 0)                           # no vector, no chunks: the index part did not happen
 
 
-def test_the_row_its_vector_and_its_chunks_are_one_transaction(tmp_path):
-    """Even with the vectors computed first, a death between the three writes must not show a partial record to
-    another connection: nothing is visible until all three are in."""
+def test_control_the_same_sole_capture_not_killed_has_its_vectors(tmp_path):
+    st, con = _store(tmp_path)
+    res = _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 30)
+    assert _rows(con)[0][2] == 1 and _rows(con)[0][3] >= 1 and _fts(con, "quokka") == [res.txid]
+
+
+def _first_then_killed_second(tmp_path):
+    st, con = _store(tmp_path)
+    first = _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 30)
+    with pytest.raises(SystemExit):
+        _archive(tmp_path, st, SECOND, die=True)
+    con.rollback()
+    second = con.execute("SELECT txid FROM archives ORDER BY archive_id DESC LIMIT 1").fetchone()[0]
+    assert second != first.txid
+    return st, con, first.txid, second
+
+
+def test_two_captures_second_killed_vector_recall_serves_the_first_labelled_and_text_finds_the_second(tmp_path):
+    st, con, first, second = _first_then_killed_second(tmp_path)
+    a = ArchiveStore(con, DIM)
+    assert a.superseded_ids() == {_id(con, first)}               # the record route: the larger capture IS the session's record
+    assert a.superseded_ids(route="vector") == {_id(con, second)}  # the vector route: a record with no vectors displaces nothing
+    hits = a.search_archives(QVEC, k=5)
+    assert [h["txid"] for h in hits] == [first] and hits[0]["newer_txid"] == second    # served, and says it is not the newest
+    assert _fts(con, "numbat") == [second]                       # text search finds what only the second holds
+
+
+def test_control_two_complete_captures_vector_recall_serves_the_second_unlabelled(tmp_path):
+    st, con = _store(tmp_path)
+    first = _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 30)
+    second = _archive(tmp_path, st, SECOND)
+    a = ArchiveStore(con, DIM)
+    assert a.superseded_ids() == a.superseded_ids(route="vector") == {_id(con, first.txid)}
+    hits = a.search_archives(QVEC, k=5)
+    assert [h["txid"] for h in hits] == [second.txid] and hits[0]["newer_txid"] is None
+
+
+def test_after_a_reindex_the_second_is_served_and_the_firsts_chunks_are_gone(tmp_path):
+    from lbrain.archive.storage import reindex_chunks
+    st, con, first, second = _first_then_killed_second(tmp_path)
+    assert _counts(con, _id(con, first))[0] >= 1
+    rep = reindex_chunks(ArchiveStore(con, DIM), _Embedder().embed)
+    assert rep["chunked"] == 1 and rep["dropped_archives"] == 1 and rep["failed"] == 0
+    assert _counts(con, _id(con, first)) == (0, 0)               # dropped only AFTER the second had its own
+    n, v = _counts(con, _id(con, second)); assert n >= 1 and n == v
+    hits = ArchiveStore(con, DIM).search_archives(QVEC, k=5)
+    assert [h["txid"] for h in hits] == [second] and hits[0]["newer_txid"] is None
+
+
+def test_a_reindex_with_no_embedder_leaves_the_firsts_chunks(tmp_path):
+    from lbrain.archive.storage import reindex_chunks
+    st, con, first, second = _first_then_killed_second(tmp_path)
+    before = _counts(con, _id(con, first))
+    rep = reindex_chunks(ArchiveStore(con, DIM), None)
+    assert rep["skipped_no_embedder"] == 1 and rep["dropped_archives"] == 0 and rep["dropped_chunks"] == 0
+    assert _counts(con, _id(con, first)) == before and before[0] >= 1
+    hits = ArchiveStore(con, DIM).search_archives(QVEC, k=5)
+    assert [h["txid"] for h in hits] == [first] and hits[0]["newer_txid"] == second
+
+
+def test_a_reindex_whose_embedder_fails_drops_nothing(tmp_path):
+    from lbrain.archive.storage import reindex_chunks
+    st, con, first, second = _first_then_killed_second(tmp_path)
+    before = _counts(con, _id(con, first))
+    def bad(texts): raise RuntimeError("model unavailable")
+    rep = reindex_chunks(ArchiveStore(con, DIM), bad)
+    assert rep["failed"] == 1 and rep["chunked"] == 0 and rep["dropped_archives"] == 0
+    assert _counts(con, _id(con, first)) == before and _counts(con, _id(con, second)) == (0, 0)
+
+
+def test_a_reindex_still_drops_the_chunks_of_a_shredded_archive_with_no_embedder(tmp_path):
+    """The privacy half needs no embedder. (A shred already removes them; this is the reindex's own guarantee, shown
+    on chunk rows put back by hand.)"""
+    from lbrain.archive.storage import reindex_chunks
+    st, con = _store(tmp_path)
+    res = _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 30)
+    aid = _id(con, res.txid)
+    con.execute("UPDATE archives SET shredded = 1 WHERE archive_id = ?", (aid,)); con.commit()
+    assert _counts(con, aid)[0] >= 1
+    rep = reindex_chunks(ArchiveStore(con, DIM), None)
+    assert rep["dropped_archives"] == 1 and _counts(con, aid) == (0, 0)
+
+
+def test_an_error_that_is_not_a_storage_error_in_an_index_write_is_rolled_back_whole_and_reported(tmp_path, two_chunks):
+    """_optional catches Exception, not only sqlite3.Error: a ValueError from the chunk writer after its first insert
+    must not commit that insert, and must not be reported as a complete capture."""
+    st, con = _store(tmp_path)
+    a = _archiver(tmp_path, st, _Embedder())
+    real = a.astore.write_archive_chunks
+    def half(txid, chunks, blobs):
+        real(txid, chunks[:1], blobs[:1])
+        raise ValueError("not a storage error")
+    a.astore.write_archive_chunks = half
+    res = _archive(tmp_path, st, _two_chunk_text(), archiver=a)
+    assert _counts(con, _id(con, res.txid)) == (0, 0)
+    assert res.chunk_vectors == 0 and "chunk vectors: it failed (ValueError)" in res.degraded and res.whole_vector is True
+    other = sqlite3.connect(tmp_path / "brain.db")
+    has = other.execute("SELECT 1 FROM sqlite_master WHERE name = 'archive_chunks'").fetchone()
+    assert not has or other.execute("SELECT COUNT(*) FROM archive_chunks").fetchone()[0] == 0
+    other.close()
+
+
+def test_the_record_is_visible_before_its_vectors_and_the_vectors_are_one_transaction(tmp_path):
+    """At the moment the chunks are being written another connection already sees the record (committed first), and
+    sees it WITHOUT a vector: the whole vector, written just before in the same transaction, is not visible alone."""
     st, con = _store(tmp_path)
     seen = []
     a = _archiver(tmp_path, st, _Embedder())
     real = a.astore.write_archive_chunks
     def spy(txid, chunks, blobs):
         other = sqlite3.connect(tmp_path / "brain.db")
-        seen.append(other.execute("SELECT COUNT(*) FROM archives").fetchone()[0]); other.close()
+        seen.append(other.execute("SELECT COUNT(*), SUM(embedded) FROM archives").fetchone()); other.close()
         return real(txid, chunks, blobs)
     a.astore.write_archive_chunks = spy
     _archive(tmp_path, st, "user: ship the quokka migration on tuesday\n" * 30, archiver=a)
-    assert seen == [0]                                           # at the moment chunks are written, no row is visible yet
+    assert seen == [(1, 0)]
     assert _rows(con)[0][2] == 1 and _rows(con)[0][3] >= 1       # and afterwards all of it is
 
 
@@ -158,18 +279,25 @@ def test_a_storage_error_in_the_chunk_writes_never_commits_a_prefix_of_them(tmp_
     assert (rows, vecs) == (2, 2)                                                # the earlier capture is untouched
 
 
-def test_a_kill_during_the_chunk_writes_rolls_the_whole_capture_back(tmp_path, two_chunks):
+def test_a_kill_during_the_chunk_writes_keeps_the_record_and_rolls_the_index_writes_back_whole(tmp_path, two_chunks):
     st, con = _store(tmp_path)
-    _archive(tmp_path, st, _two_chunk_text())
-    before = _rows(con)
+    first = _archive(tmp_path, st, _two_chunk_text())
     a = _archiver(tmp_path, st, _Embedder())
-    def die(txid, chunks, blobs): raise SystemExit("killed while writing chunks")
+    real = a.astore.write_archive_chunks
+    def die(txid, chunks, blobs):
+        real(txid, chunks[:1], blobs[:1])
+        raise SystemExit("killed while writing chunks")
     a.astore.write_archive_chunks = die
     with pytest.raises(SystemExit):
         _archive(tmp_path, st, _two_chunk_text(2), archiver=a)
-    assert _rows(con) == before and ArchiveStore(con, DIM).superseded_ids() == set()
     other = sqlite3.connect(tmp_path / "brain.db")
-    assert other.execute("SELECT COUNT(*) FROM archives").fetchone()[0] == 1 ; other.close()
+    assert other.execute("SELECT COUNT(*) FROM archives").fetchone()[0] == 2          # the record stands
+    new_id, emb = other.execute("SELECT archive_id, embedded FROM archives ORDER BY archive_id DESC LIMIT 1").fetchone()
+    other.close()
+    assert emb == 0 and _counts(con, new_id) == (0, 0)                                # no vector alone, no chunk prefix
+    store = ArchiveStore(con, DIM)
+    assert store.superseded_ids(route="vector") == {new_id}                           # vector recall still serves the first
+    assert [h["txid"] for h in store.search_archives(QVEC, k=5)] == [first.txid]
 
 
 def test_an_ordinary_embedder_failure_is_reported_as_degraded_not_as_complete(tmp_path, two_chunks):

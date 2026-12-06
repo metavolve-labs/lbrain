@@ -49,6 +49,9 @@ def register(mcp) -> None:
             for i, r in enumerate(rows, 1):
                 out.append(f"[{i}] {r['title']}  (dist={r['dist']:.3f})")
                 out.append(f"    txid {r['txid']}  ·  {r['namespace']}  ·  {r['n_bytes']} bytes")
+                if r.get("newer_txid"):
+                    out.append(f"    NOT THE NEWEST capture of this session: {r['newer_txid']} is newer and its vectors "
+                               "are not written yet (text search finds it; a reindex completes it)")
                 out.append(f"    {amp.fence(r['snapshot'].strip().replace(chr(10), ' ')[:width])}\n")
             out.append("Fetch a full record: `lbrain retrieve --txid <txid>`")
             return "\n".join(out)

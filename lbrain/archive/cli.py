@@ -287,6 +287,9 @@ def recall(query, k, namespace, chars):
         when = _dt.datetime.fromtimestamp(r["created"], _dt.timezone.utc).strftime("%Y-%m-%d") if r["created"] else "?"  # UTC frame
         click.secho(f"  [{i}] {r['title']}  (dist {r['dist']:.3f})", fg="yellow")
         click.echo(f"      txid {r['txid']}  ·  {when}  ·  {r['namespace']}  ·  {r['n_bytes']} bytes")
+        if r.get("newer_txid"):
+            click.echo(f"      NOT THE NEWEST capture of this session: {r['newer_txid']} is newer and its vectors are not "
+                       "written yet (text search finds it; a reindex completes it)")
         preview = r["snapshot"].strip().replace("\n", " ")[:width]
         click.echo(f"      {preview}\n")
     click.echo(f"  → full record: lbrain retrieve --txid <txid>")
