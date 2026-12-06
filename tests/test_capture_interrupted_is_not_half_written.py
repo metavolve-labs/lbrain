@@ -113,3 +113,76 @@ def test_an_embedder_that_fails_ordinarily_still_captures_as_before(tmp_path):
     a.archive(b"user: ship the quokka migration on tuesday\n" * 30, title="sess-1", passphrase="p" * 16, force_extractive=True)
     assert len(_rows(con)) == 1 and _rows(con)[0][2:] == (0, 0)
     assert con.execute("SELECT COUNT(*) FROM fts_archives WHERE fts_archives MATCH 'quokka'").fetchone()[0] == 1
+
+
+# ---- version 2 (CVO 2026-12-06): a failure INSIDE the storage writes -------------------------------------------------
+
+def _two_chunk_text(n=1):
+    return ("user: ship the quokka migration on tuesday and tell the wombat team\n" * 60) * n     # > one 1,800-char chunk
+
+
+def _counts(con, archive_id):
+    rows = con.execute("SELECT rowid FROM archive_chunks WHERE archive_id = ?", (archive_id,)).fetchall() \
+        if con.execute("SELECT 1 FROM sqlite_master WHERE name = 'archive_chunks'").fetchone() else []
+    vecs = sum(con.execute("SELECT COUNT(*) FROM vec_archive_chunks WHERE rowid = ?", (r[0],)).fetchone()[0] for r in rows)
+    return len(rows), vecs
+
+
+class _BadSecondChunk(_Embedder):
+    """A valid first chunk vector and a malformed second one: the vector table refuses the second insert."""
+    def embed(self, texts):
+        out = [self._v() for _ in texts]
+        if len(out) > 1: out[1] = b"not-a-vector"
+        return out
+
+
+@pytest.fixture
+def two_chunks(monkeypatch):
+    """The extractive snapshot of a short test session is one chunk. Force two, so a prefix of them is possible."""
+    from lbrain.archive import storage
+    monkeypatch.setattr(storage, "chunk_snapshot", lambda text, **kw: [text[: len(text) // 2], text[len(text) // 2:]] if text.strip() else [])
+
+
+def test_a_storage_error_in_the_chunk_writes_never_commits_a_prefix_of_them(tmp_path, two_chunks):
+    st, con = _store(tmp_path)
+    first = _archive(tmp_path, st, _two_chunk_text())
+    a = _archiver(tmp_path, st, _BadSecondChunk())
+    res = _archive(tmp_path, st, _two_chunk_text(2), archiver=a)                 # the same session, grown
+    new_id = con.execute("SELECT archive_id FROM archives WHERE txid = ?", (res.txid,)).fetchone()[0]
+    assert _counts(con, new_id) == (0, 0)                                        # not "2 chunk rows, 1 vector"
+    assert first.degraded == "" and first.whole_vector is True and first.chunk_vectors == 2
+    assert res.chunk_vectors == 0 and "chunk vectors: storage refused it" in res.degraded
+    assert res.whole_vector is True                                              # the other optional write stood
+    old_id = con.execute("SELECT archive_id FROM archives WHERE txid = ?", (first.txid,)).fetchone()[0]
+    rows, vecs = _counts(con, old_id)
+    assert (rows, vecs) == (2, 2)                                                # the earlier capture is untouched
+
+
+def test_a_kill_during_the_chunk_writes_rolls_the_whole_capture_back(tmp_path, two_chunks):
+    st, con = _store(tmp_path)
+    _archive(tmp_path, st, _two_chunk_text())
+    before = _rows(con)
+    a = _archiver(tmp_path, st, _Embedder())
+    def die(txid, chunks, blobs): raise SystemExit("killed while writing chunks")
+    a.astore.write_archive_chunks = die
+    with pytest.raises(SystemExit):
+        _archive(tmp_path, st, _two_chunk_text(2), archiver=a)
+    assert _rows(con) == before and ArchiveStore(con, DIM).superseded_ids() == set()
+    other = sqlite3.connect(tmp_path / "brain.db")
+    assert other.execute("SELECT COUNT(*) FROM archives").fetchone()[0] == 1 ; other.close()
+
+
+def test_an_ordinary_embedder_failure_is_reported_as_degraded_not_as_complete(tmp_path, two_chunks):
+    st, con = _store(tmp_path)
+    class _Bad(_Embedder):
+        def embed_one(self, text): raise RuntimeError("model unavailable")
+        def embed(self, texts): raise RuntimeError("model unavailable")
+    res = _archive(tmp_path, st, _two_chunk_text(), archiver=_archiver(tmp_path, st, _Bad()))
+    assert res.whole_vector is False and res.chunk_vectors == 0
+    assert "whole vector: the embedder failed" in res.degraded and "chunk vectors: the embedder failed" in res.degraded
+
+
+def test_no_embedder_configured_is_not_called_degraded(tmp_path):
+    st, con = _store(tmp_path)
+    res = _archive(tmp_path, st, _two_chunk_text(), archiver=_archiver(tmp_path, st, None))
+    assert res.degraded == "" and res.whole_vector is False and res.chunk_vectors == 0

@@ -520,6 +520,11 @@ class ArchiveResult:
     transport: str
     source_hash: str = ""
     skipped: bool = False  # True when idempotent capture found this content already archived
+    # What of the record is actually searchable by vector (2026-12-06). A capture is stored and text-searchable either
+    # way; these say whether its whole-snapshot vector and its chunk vectors were written. None = not known (a skip).
+    whole_vector: bool | None = None
+    chunk_vectors: int | None = None
+    degraded: str = ""     # why a vector or the chunks are missing, in words; "" when nothing is missing
 
 
 def _source_hash(payload: bytes) -> str:
@@ -576,7 +581,7 @@ class Archiver:
         # model; a harness cancelling its SessionEnd hook is enough) left a row with no vector and no chunks.
         text = _decode_text(payload)
         snapshot = make_snapshot(text, self.cfg, model=snapshot_model, force_extractive=force_extractive)
-        whole_vec, chunks, chunk_vecs = None, [], []
+        whole_vec, chunks, chunk_vecs, chunk_failed = None, [], [], False
         if self.embedder is not None:
             try:
                 whole_vec = self.embedder.embed_one(snapshot)
@@ -587,7 +592,7 @@ class Archiver:
                 chunks = chunk_snapshot(snapshot)
                 chunk_vecs = self.embedder.embed(chunks) if chunks else []
             except Exception:
-                chunks, chunk_vecs = [], []  # chunk vectors are best-effort too; the whole-snapshot vector still serves
+                chunks, chunk_vecs, chunk_failed = [], [], True  # best-effort too; the whole-snapshot vector still serves
 
         payload_env, key_env = crypto.encrypt(payload, passphrase)
 
@@ -620,22 +625,42 @@ class Archiver:
                 transport=self.transport.name,
                 source_hash=src_hash,
             )
+            # Each optional write is all-or-none inside a savepoint. A storage error used to be swallowed here, and the
+            # transaction then committed whatever prefix had been written: chunk rows without their vectors, reported
+            # as a successful capture (CVO 2026-12-06, reproduced with a malformed second chunk vector).
+            wrote_whole, wrote_chunks, why = False, 0, []
             if whole_vec is not None:
-                try:
-                    self.astore.write_archive_embedding(txid, whole_vec)
-                except sqlite3.Error:
-                    pass
+                wrote_whole = self._optional(lambda: self.astore.write_archive_embedding(txid, whole_vec), "whole vector", why)
+            elif self.embedder is not None:
+                why.append("whole vector: the embedder failed")
             if chunks and len(chunks) == len(chunk_vecs):
-                try:
-                    self.astore.write_archive_chunks(txid, chunks, chunk_vecs)
-                except sqlite3.Error:
-                    pass
+                if self._optional(lambda: self.astore.write_archive_chunks(txid, chunks, chunk_vecs), "chunk vectors", why):
+                    wrote_chunks = len(chunks)
+            elif chunk_failed or chunks:
+                why.append("chunk vectors: the embedder failed")
 
         return ArchiveResult(
             txid=txid, namespace=namespace, title=title, n_bytes=len(payload),
             snapshot=snapshot, snapshot_chars=len(snapshot), transport=self.transport.name,
             source_hash=src_hash, skipped=False,
+            whole_vector=wrote_whole, chunk_vectors=wrote_chunks, degraded="; ".join(why),
         )
+
+    def _optional(self, write, what: str, why: list) -> bool:
+        """Run one optional write inside a savepoint. On a storage error the WHOLE of that write is rolled back (never a
+        prefix of it) and the reason is recorded; the capture itself goes on. Anything that is not a storage error,
+        a kill included, leaves through ``batch()``, which rolls the whole capture back."""
+        db = self.astore.db
+        db.execute("SAVEPOINT capture_optional")
+        try:
+            write()
+        except sqlite3.Error as e:
+            db.execute("ROLLBACK TO SAVEPOINT capture_optional")
+            db.execute("RELEASE SAVEPOINT capture_optional")
+            why.append(f"{what}: storage refused it ({type(e).__name__})")
+            return False
+        db.execute("RELEASE SAVEPOINT capture_optional")
+        return True
 
     def _check_float(self, txid: str) -> dict | None:
         """Float guard (off unless ``arweave_float_min_ar`` > 0). Reads the paying wallet's

@@ -248,6 +248,9 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
         click.echo(f"· already captured: {label} ({res.txid[:16]}…)")
         click.echo(f"LBRAIN-TXID {res.txid}")   # machine line, own line, last: the only thing the epoch sweep parses (CSO P-A/X7)
         return
+    if getattr(res, "degraded", ""):
+        # said even under --quiet: a capture that is stored but not fully vector-searchable is not the same as a capture
+        click.echo(f"! captured WITHOUT all of its vectors ({res.degraded}); the text is stored and text-searchable", err=True)
     if quiet:
         click.echo(f"✓ captured {label} → {res.transport}:{res.txid[:16]}… ({res.n_bytes}B)")
     else:
