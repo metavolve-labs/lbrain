@@ -186,3 +186,32 @@ def test_no_embedder_configured_is_not_called_degraded(tmp_path):
     st, con = _store(tmp_path)
     res = _archive(tmp_path, st, _two_chunk_text(), archiver=_archiver(tmp_path, st, None))
     assert res.degraded == "" and res.whole_vector is False and res.chunk_vectors == 0
+
+
+# ---- the capture COMMAND says so, even under --quiet -----------------------------------------------------------------
+
+def test_the_capture_command_prints_the_degraded_line_under_quiet(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    from lbrain import config as config_mod
+    from lbrain.archive import cli as acli
+
+    home = config_mod.CONFIG_DIR
+    (home / "config.toml").write_text(f'db_path = "{home}/brain.db"\nembedding_provider = "local"\nembedding_dim = {DIM}\n')
+    monkeypatch.setenv("LBRAIN_ARCHIVE_PASSPHRASE", "captured-test-pass")
+
+    class _Bad(_Embedder):
+        def embed_one(self, text): raise RuntimeError("model unavailable")
+        def embed(self, texts): raise RuntimeError("model unavailable")
+    monkeypatch.setattr(acli, "make_embedder", lambda cfg: _Bad())
+    t = tmp_path / "t.jsonl"
+    t.write_text('{"type":"user","timestamp":"2026-11-18T09:00:01Z","message":{"content":"ship the quokka migration on tuesday"}}\n' * 20)
+    try:
+        r = CliRunner(mix_stderr=False).invoke(acli.capture, ["--from-file", str(t), "--session-id", "sess-cli-1", "--quiet"])
+        err = r.stderr
+    except TypeError:                                             # a click without mix_stderr: stderr is in output
+        r = CliRunner().invoke(acli.capture, ["--from-file", str(t), "--session-id", "sess-cli-1", "--quiet"])
+        err = r.output
+    assert r.exit_code == 0, r.output
+    assert "captured WITHOUT all of its vectors" in err and "the embedder failed" in err
+    assert "✓ captured sess-cli-1" in r.output and "LBRAIN-TXID " in r.output      # the machine line is still last and intact
+    assert r.output.strip().splitlines()[-1].startswith("LBRAIN-TXID ")
