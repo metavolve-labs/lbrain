@@ -214,3 +214,19 @@ def test_end_to_end_the_next_capture_of_another_session_completes_a_record_left_
     con.close()
     line = [l for l in pointer_lines(home, _cfg(home)) if "sess-quo" in l]
     assert len(line) == 1 and "use lbrain recall" in line[0] and "NOT yet found" not in line[0]
+
+
+def test_end_to_end_an_already_captured_capture_also_completes_its_own_record(tmp_path):
+    """The 'already captured' path (the same transcript captured again) returns early for the record itself; it must
+    still write the vectors that record was left without."""
+    home = _legacy_captured_home(tmp_path, "h4")
+    con = sqlite3.connect(Path(home) / "brain.db")
+    aid, = con.execute("SELECT archive_id FROM archives").fetchone()
+    con.execute("DELETE FROM archive_chunks WHERE archive_id = ?", (aid,))
+    con.execute("UPDATE archives SET embedded = 0 WHERE archive_id = ?", (aid,)); con.commit(); con.close()
+    out = _run(tmp_path, home, "capture", "--from-file", str(tmp_path / "transcript.jsonl"), "--session-id", "sess-quokka-0001")
+    assert "already captured" in out.stdout and "wrote the vectors of 1 earlier capture(s)" in out.stdout, out.stdout + out.stderr
+    con = sqlite3.connect(Path(home) / "brain.db")
+    assert con.execute("SELECT COUNT(*), SUM(embedded) FROM archives").fetchone() == (1, 1)
+    assert con.execute("SELECT COUNT(*) FROM archive_chunks WHERE archive_id = ?", (aid,)).fetchone()[0] >= 1
+    con.close()
