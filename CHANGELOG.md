@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.13 — 2026-12-07
+
+Two fixes to session capture on a home made by the documented install (`lbrain init`, no epochs).
+
+**The capture pointer lists captured sessions on such a home.** After a compaction the SessionStart hook printed
+nothing there, although the capture existed: the pointer read a spool that only an epoch-managed home has. It now
+reads the archive directly: one line per captured session, the newest capture, bounded, read-only.
+
+**A capture that is cut off keeps its record, and never leaves a half-written index.**
+
+- The record (encrypted payload, key, row) is stored before the slow embedding step, so a capture interrupted while
+  embedding is still listed by `lbrain archives` and returned by `lbrain retrieve --txid`.
+- Vectors are written afterwards, all or none. An error is reported ("captured WITHOUT all of its vectors") and is
+  never a silent partial index.
+- A newer capture with no vectors no longer hides an older, indexed capture of the same session from
+  `lbrain recall`; the older one is served and says a newer capture exists.
+- Each later `lbrain capture`, of any session, writes the missing vectors of up to three earlier captures.
+- The chunk reindex builds before it drops.
+
+**A limit.** Missing vectors are written after a capture's own embedding. A harness that cancels every capture during
+that step never reaches it; for such a setup, vectors arrive only when some capture runs to its end. The records are
+kept either way.
+
+Not changed: ranking, the public API, and the capture path of epoch-managed homes.
+
 ## 0.1.12 — 2026-12-05
 
 Documentation only. No code path changes; the engine is 0.1.11's.
