@@ -170,7 +170,11 @@ refresh_index() {  # import any lair/memory edits + embed a SMALL stale backlog
         printf '[%s] epoch home: LOCK-UNOPENABLE: no shared box lock can be opened by uid %s (tried %s /run/lbrain /run/lock /tmp; fs.protected_regular?) — building under the PER-USER lock %s; install the shared directory: tmpfiles.d "d /run/lbrain 2770 root cell -"\n' \
           "$(date -Is)" "$(id -u)" "${LBRAIN_BUILD_LOCK:-<unset>}" "$lockf" >>"$LOG" 2>&1
       fi
-      if ! flock -n 9; then
+      # With one busy home on a box, a single non-blocking try can lose EVERY beat: measured 2026-12-07, one home
+      # deferred on every beat for a day and its epoch went 17 hours stale while another home held the lock.
+      # LBRAIN_BUILD_LOCK_WAIT is how many seconds a beat waits for the box lock; unset or 0 keeps the old behaviour
+      # (try once, defer). Keep it below the unit's start timeout minus the build timeout.
+      if ! flock -w "${LBRAIN_BUILD_LOCK_WAIT:-0}" 9; then
         printf '[%s] epoch home: %s; staged_captures=%s — another home is building on this box (lock %s held); deferred to a later beat\n' \
           "$(date -Is)" "${drift:-no source drift}" "$staged" "$lockf" >>"$LOG" 2>&1
         return 0
