@@ -303,8 +303,25 @@ cat >&2 <<MSG
 MSG
 
 if [ "$MODE" = "block" ]; then
-  exit 2
+  exit 2                       # the harness blocks the call and gives the model the text above
 fi
+
+# A reminder only. A hook that exits 0 keeps its stderr from the model (measured on Claude
+# Code and on Codex CLI: the text above then reaches the person at the terminal and nobody
+# who can act on it). The channel both harnesses hand to the model is one JSON document on
+# stdout with additionalContext; the call still runs. It states a fact, gives no order,
+# echoes nothing from the call, and decides no permission.
+LBRAIN_BIN="$LBRAIN_BIN" LBRAIN_WIN="$WIN" python3 -c "
+import json, os
+b = os.environ.get('LBRAIN_BIN', 'lbrain'); w = os.environ.get('LBRAIN_WIN', '30')
+print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext':
+    'This read is under a folder that the local LBrain memory of this project indexes, and the memory has not been '
+    'asked in this session (or not in the last ' + w + ' minutes). The memory answers questions about these notes '
+    'directly and marks a note that a later note replaced, which a file read alone does not: '
+    + b + ' query \\\"<the question>\\\" for meaning, ' + b + ' search \\\"<the literal string>\\\" for an exact phrase; '
+    'the same two are available as the lair_query and lair_search tools. In a shell command, a read already preceded '
+    'by a memory query can carry LBRAIN_OK=\\\"<the query you ran>\\\" in front of it.'}}))
+" 2>/dev/null
 exit 0
 """
 
