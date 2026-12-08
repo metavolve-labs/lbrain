@@ -243,3 +243,33 @@ def test_after_three_refusals_with_no_consult_the_session_only_reminds(gate):
     assert rc == 0 and "memory first" in err
     assert gate.fire("Read", {"file_path": str(gate.proj / "docs" / "n8.md")}, session="other")[0] == 2, \
         "the bound is per session"
+
+
+def test_a_reminder_reaches_the_model_on_the_channel_a_harness_hands_it(gate):
+    """Measured 2026-12-03 on Claude Code and 2026-12-07 on Codex CLI: with exit 0 the stderr reminder reaches
+    no request the model sees. Warn mode must also print ONE JSON document on stdout carrying additionalContext
+    (the form both harnesses place beside the tool call), decide no permission, and echo nothing from the call."""
+    payload = {"tool_name": "Read", "tool_input": {"file_path": str(gate.proj / "docs" / "n7.md")},
+               "session_id": "w1", "cwd": str(gate.proj)}
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(gate.home.parent), "LBRAIN_HOME": str(gate.home),
+           "LBRAIN_FIRST_MODE": "warn"}
+    r = subprocess.run([str(gate.hook)], input=json.dumps(payload), text=True, capture_output=True, env=env)
+    assert r.returncode == 0 and "memory first" in r.stderr            # the person at the terminal still sees it
+    hso = json.loads(r.stdout)["hookSpecificOutput"]                    # stdout is exactly one JSON document
+    assert hso["hookEventName"] == "PreToolUse" and "permissionDecision" not in hso
+    ctx = hso["additionalContext"]
+    assert "query" in ctx and "search" in ctx and "LBRAIN_OK=" in ctx and len(ctx) < 1500
+    assert "n7.md" not in ctx and str(gate.proj) not in ctx              # nothing from the call
+
+
+def test_a_block_prints_no_json_and_a_stamp_or_an_open_gate_prints_nothing(gate):
+    payload = {"tool_name": "Read", "tool_input": {"file_path": str(gate.proj / "README.md")}, "session_id": "b1", "cwd": str(gate.proj)}
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(gate.home.parent), "LBRAIN_HOME": str(gate.home)}
+    r = subprocess.run([str(gate.hook)], input=json.dumps(payload), text=True, capture_output=True, env=env)
+    assert r.returncode == 2 and r.stdout == ""                          # block: the stderr text is the channel
+    consult = {"tool_name": "mcp__lbrain__lair_query", "tool_input": {"query": "deploy flag"}, "session_id": "b1", "cwd": str(gate.proj)}
+    s = subprocess.run([str(gate.hook), "stamp"], input=json.dumps(consult), text=True, capture_output=True, env=env)
+    assert s.returncode == 0 and s.stdout == ""                          # the PostToolUse half never speaks (no second reminder)
+    again = subprocess.run([str(gate.hook)], input=json.dumps(payload), text=True, capture_output=True,
+                           env={**env, "LBRAIN_FIRST_MODE": "warn"})
+    assert again.returncode == 0 and again.stdout == ""                  # asked already: nothing to say
