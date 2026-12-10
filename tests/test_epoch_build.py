@@ -139,8 +139,10 @@ def test_hollow_source_root_refuses_without_confirmation(tmp_path):
         f.unlink()  # the root EXISTS but enumerates empty — decoy/hollow
     with pytest.raises(epoch_build.EpochError, match="enumerated EMPTY"):
         epoch_build.build(home, _cfg(home, srcs))
-    r = epoch_build.build(home, _cfg(home, srcs), confirm_source_removed=(srcs[1],))
-    assert r["published"] and r["docs"] == 2
+    # the flag asserts a root was REMOVED; a hollow
+    # root is PRESENT, so the flag is refused for it, never a publish word.
+    with pytest.raises(epoch_build.EpochError, match="PRESENT"):
+        epoch_build.build(home, _cfg(home, srcs), confirm_source_removed=(srcs[1],))
 
 
 def test_vanished_source_root_refuses_without_confirmation(tmp_path):
