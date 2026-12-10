@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.14 — 2026-12-10
+
+A fix release.
+
+**A large session transcript no longer costs many times its size in memory.** The transcript renderers decoded the
+whole payload, split it into a list of lines and kept every parsed row: a 724 MB session peaked at 6.7 GB, and under a
+service memory ceiling its capture was throttled until the build was killed, at every beat. The renderers now read the
+payload line by line. Measured on that session: peak 6.7 GB to 0.8 GB, the output identical.
+
+**The heartbeat hook.**
+
+- A killed build is certainly dead before anything is cleaned up (the process group is killed 30 s after the
+  timeout's TERM), and its staging folder is then removed by the engine's own cleaner. Before, each killed build left
+  its staging behind.
+- A source-mirror pair is refused unless its destination is new, empty or already marked as a mirror, and the sync acts on the very folder
+  that was checked (resolved path, device and inode compared, CR line endings and TAB-separated paths handled).
+- `LBRAIN_BUILD_LOCK_WAIT` is an optional wait for the box build lock (default 0: unchanged).
+
+**`lbrain epoch build` refuses a hollow source root.** A configured root that exists but enumerates empty is refused
+on every build, the first included. `--confirm-source-removed` is for a root that is gone: it is refused for a root
+still present on disk, and the hollow refusal no longer suggests it.
+
+**Serving says when no record answers the question.** When a question keeps records and none of them is admissible
+as an answer, the served block opens with one sentence saying so.
+
 ## 0.1.13 — 2026-12-07
 
 Two fixes to session capture on a home made by the documented install (`lbrain init`, no epochs).

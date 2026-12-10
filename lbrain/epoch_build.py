@@ -361,6 +361,7 @@ def validate_candidate(
     confirmed_removed: set[str],
     prior_abs: dict[str, list[str]] | None = None,
     volatile: frozenset[str] | set[str] = frozenset(),
+    hollow_exempt: frozenset[str] | set[str] = frozenset(),
 ) -> list[str]:
     """Every failure is a string naming what refused and why. Empty list = pass.
 
@@ -406,6 +407,34 @@ def validate_candidate(
         # this: test_vanished_source_root_refuses_without_confirmation.
         _volatile = volatile
         for src in (str(Path(s)) for s in sources):
+            # --confirm-source-removed asserts a root
+            # was REMOVED. Naming a root that is still PRESENT is refused:
+            # a present root was not removed, and a hollow one is a different
+            # state that no flag word covers.
+            if src in confirmed_removed and source_root_present(src):
+                failures.append(
+                    f"deletion-manifest: --confirm-source-removed names source root {src}, "
+                    "but that root is PRESENT on disk — refuse. The flag is for a root that "
+                    "was removed on purpose; a present root was not removed. Check the mount, "
+                    "the path and the permissions, or remove it from sources if it should no "
+                    "longer be a source")
+                continue
+            # a configured root that exists but enumerates EMPTY is a
+            # hollow root on ANY build, including the first — with no prior
+            # epoch the checks below never ran and the build published zero
+            # docs from it in silence. Volatile (drainable) roots are exempt.
+            if (src not in confirmed_removed and src not in volatile
+                    and src not in {str(Path(x)) for x in hollow_exempt}
+                    and source_root_present(src) and not discover([Path(src)])):
+                _prior = prior_inv.get(src, {})
+                failures.append(
+                    f"deletion-manifest: source root {src} enumerated EMPTY while "
+                    + (f"the prior epoch held {len(_prior)} docs (decoy/hollow root)"
+                       if _prior else "this build would publish 0 docs from it")
+                    + " \u2014 refuse. The folder EXISTS but holds no indexable file: "
+                    "check the mount, the path and the permissions first. If the root is "
+                    "empty on purpose, remove it from sources")
+                continue
             prior_docs = prior_inv.get(src, {})
             if not prior_docs or src in confirmed_removed:
                 continue
@@ -426,8 +455,7 @@ def validate_candidate(
                     f"deletion-manifest: source root {src} enumerated EMPTY while the prior "
                     f"epoch held {len(prior_docs)} docs (decoy/hollow root) — refuse. The folder EXISTS "
                     "but holds no indexable file: check the mount, the path and the permissions first. "
-                    "--confirm-source-removed is for a root whose contents were removed ON PURPOSE: "
-                    f"passing it here DROPS all {len(prior_docs)} of this root's docs from the next epoch")
+                    "If the root is empty on purpose, remove it from sources")
 
         # -- source collapse: the candidate against the PRIOR EPOCH, per source root (2026-10-16) --
         # CCO-REFRESH-20261016T111454: a wake build produced a candidate with 0 docs while every source root
@@ -468,8 +496,7 @@ def validate_candidate(
                     f"source-collapse: {src}: candidate holds {kept} docs vs {expected_n} expected from the "
                     f"prior epoch ({prior_n - expected_n} more now excluded by markers) — a scan that lost most "
                     "of a root is not a deletion; refuse. The root is still there: look for a failed scan "
-                    "(mount, permissions, an exclude marker) before anything else. --confirm-source-removed "
-                    f"is for files removed ON PURPOSE: passing it here publishes this root with {kept} docs")
+                    "(mount, permissions, an exclude marker) before anything else")
 
         # -- vector sanity (Grok G3: the right number of zeros) --
         # FULL scan, not first-32 (CSO R4: the realistic embed-failure shape is
@@ -1092,7 +1119,8 @@ def build(
                     prior_abs[key] = [a for a in prior_abs[key] if a not in captures_credited]
             failures = validate_candidate(
                 staging_db, embedding_dim=cfg.embedding_dim, sources=sources,
-                prior_inv=prior_inv, confirmed_removed=confirmed, prior_abs=prior_abs, volatile=volatile_roots)
+                prior_inv=prior_inv, confirmed_removed=confirmed, prior_abs=prior_abs, volatile=volatile_roots,
+                hollow_exempt={str(Path(captures_root))})
             if rebase_source:
                 gcon = sqlite3.connect(str(staging_db))
                 try:

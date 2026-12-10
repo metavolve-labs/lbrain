@@ -22,6 +22,46 @@ set +e
 # cron runs with a minimal PATH — make lbrain + bun reachable like the other hooks do.
 export PATH="/usr/local/bin:$HOME/.bun/bin:$PATH"
 
+# Says why a `<src> <dst>` mirror pair must NOT be synced; prints nothing when it may.
+# Splits one source-mirror.conf line into LBM_SRC and LBM_DST (review 2026-12-10: `read -r a b`
+# gave the second name the rest of the line, so a path with a space became a wrong pair). A TAB separates the two paths
+# when either holds a space; otherwise exactly two space-separated fields, as before. Anything else does not parse.
+lbrain_mirror_parse() {
+  local line="$1" a b rest
+  LBM_SRC=""; LBM_DST=""
+  line="${line%$'\r'}"                       # a Windows-edited file ends lines in CR; with it the destination became a twin folder (review 2026-12-10)
+  case "$line" in *$'\r'*) return 1 ;; esac
+  case "$line" in
+    *$'\t'*) LBM_SRC="${line%%$'\t'*}"; LBM_DST="${line#*$'\t'}"
+             case "$LBM_DST" in *$'\t'*) return 1 ;; esac
+             ;;   # paths in the TAB form are taken exactly as written: trimming would name a different folder
+    *) read -r a b rest <<<"$line"; [ -z "$rest" ] || return 1; LBM_SRC="$a"; LBM_DST="$b" ;;
+  esac
+  [ -n "$LBM_SRC" ]
+}
+
+lbrain_mirror_refusal() {
+  local src="$1" dst="$2" real
+  [ -n "$dst" ] || { echo "no destination on the line"; return 0; }
+  case "$src" in /*) ;; *) echo "source is not an absolute path"; return 0 ;; esac
+  case "$dst" in /*) ;; *) echo "destination is not an absolute path"; return 0 ;; esac
+  [ -d "$src" ] || { echo "source is not a directory"; return 0; }
+  [ -n "$(ls -A -- "$src" 2>/dev/null)" ] || { echo "source is empty, a sync would empty the destination"; return 0; }
+  [ ! -L "$dst" ] || { echo "destination is a symbolic link"; return 0; }
+  real=$(realpath -m -- "$dst" 2>/dev/null) || { echo "destination cannot be resolved"; return 0; }
+  case "$real" in
+    /|/root|/home|/home/*|/etc|/etc/*|/usr|/usr/*|/var|/bin|/sbin|/lib|/lib64|/boot|/opt|/srv|/mnt|/mnt/*|/tmp|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
+      case "$real" in /home/*/*|/mnt/*/*) ;; *) echo "destination is a root, home, system folder or drive"; return 0 ;; esac ;;
+  esac
+  [ "$real" != "${HOME%/}" ] || { echo "destination is the home folder"; return 0; }
+  case "$real" in /*/*) ;; *) echo "destination is a top-level folder"; return 0 ;; esac
+  if [ -e "$real" ] && [ ! -e "$real/.lbrain-source-mirror" ] && [ -n "$(ls -A -- "$real" 2>/dev/null)" ]; then
+    echo "destination exists, is not empty and has no .lbrain-source-mirror marker"; return 0
+  fi
+  return 0
+}
+
+
 MODE="${1:---hook}"
 LB="${LBRAIN_BIN:-lbrain}"
 LBHOME="${LBRAIN_HOME:-$HOME/.lbrain}"
@@ -90,11 +130,60 @@ refresh_index() {  # import any lair/memory edits + embed a SMALL stale backlog
     # Home-scoped source mirror (2026-11-07): a home that scans 9p sources from a Linux-native copy lists
     # `<src>  <dst>` pairs in $LBHOME/source-mirror.conf; synced here, before the drift check, only when the build floor allows a build (a deferred beat walks no 9p). No file, no-op.
     if [ -f "$LBHOME/source-mirror.conf" ] && [ $(( $(date +%s) - $(stat -c %Y "$epoch_db" 2>/dev/null || echo 0) )) -ge "${LBRAIN_BUILD_MIN_SEC:-3600}" ]; then
-      local msrc mdst mt0 mrc
-      while read -r msrc mdst; do
-        case "$msrc" in ''|'#'*) continue ;; esac
+      local msrc mdst mt0 mrc mwhy
+      local mline mreal msreal mid
+      while IFS= read -r mline || [ -n "$mline" ]; do
+        case "${mline#"${mline%%[![:space:]]*}"}" in ''|'#'*) continue ;; esac
+        if ! lbrain_mirror_parse "$mline"; then
+          printf '[%s] source-mirror: REFUSED a line that does not parse (two paths; a TAB between them when a path holds a space); nothing was synced or deleted\n' "$(date -Is)" >>"$LOG" 2>&1
+          continue
+        fi
+        msrc="$LBM_SRC"; mdst="$LBM_DST"
+        # 2026-12-09: rsync --delete removes whatever the destination holds that the source lacks.
+        # A one-field line left the destination EMPTY, so the delete would have landed on "/". Refuse any pair whose
+        # destination is not provably a mirror this hook made; a refusal is logged and the beat goes on.
+        # Finding 2.1 (review 2026-12-10): the guard judged the RESOLVED path and this block then created,
+        # marked and synced the UNRESOLVED string, so a destination swapped for a symlink in between was followed.
+        # Order now: resolve ONCE; judge the resolved path; create it; check again that neither the name on the line nor
+        # the resolved path has become a link and that both still resolve to the same place; only then leave the marker
+        # and sync, both on the resolved path. The sync then runs from INSIDE the destination (below), so a swap of
+        # its name after that point cannot redirect it.
+        mwhy=""; mreal=""; msreal=""; mid=""
+        if [ -L "$mdst" ]; then mwhy="destination is a symbolic link"
+        else mreal=$(realpath -m -- "$mdst" 2>/dev/null) || mwhy="destination cannot be resolved"; fi
+        [ -n "$mwhy" ] || mwhy=$(lbrain_mirror_refusal "$msrc" "${mreal:-$mdst}")
+        if [ -z "$mwhy" ]; then
+          mkdir -p -- "$mreal" 2>/dev/null || mwhy="destination could not be created"
+        fi
+        mid=""; [ -n "$mwhy" ] || mid=$(stat -c %d:%i -- "$mreal" 2>/dev/null)   # the judged folder itself, not its name
+        if [ -z "$mwhy" ] && { [ -L "$mdst" ] || [ -L "$mreal" ] || [ "$(realpath -m -- "$mreal" 2>/dev/null)" != "$mreal" ] || [ "$(realpath -m -- "$mdst" 2>/dev/null)" != "$mreal" ]; }; then
+          mwhy="destination changed between the check and the sync"
+        fi
+        [ -n "$mwhy" ] || mwhy=$(lbrain_mirror_refusal "$msrc" "$mreal")
+        if [ -n "$mwhy" ]; then
+          printf '[%s] source-mirror: REFUSED %s -> %s (%s); nothing was synced or deleted\n' "$(date -Is)" "$msrc" "${mdst:-<empty>}" "$mwhy" >>"$LOG" 2>&1
+          continue
+        fi
+        # The SOURCE is resolved too (same review): rsync was handed the name as written, so a source swapped at the last
+        # moment synced a foreign folder in and deleted the mirror's content.
+        if [ -L "$msrc" ]; then mwhy="source is a symbolic link"
+        else msreal=$(realpath -e -- "$msrc" 2>/dev/null) || mwhy="source cannot be resolved"; fi
+        if [ -n "$mwhy" ]; then
+          printf '[%s] source-mirror: REFUSED %s -> %s (%s); nothing was synced or deleted\n' "$(date -Is)" "$msrc" "$mdst" "$mwhy" >>"$LOG" 2>&1
+          continue
+        fi
+        # The last instant is closed by ENTERING the destination first: once this subshell stands in the folder, a swap
+        # of its name cannot move the sync (rsync writes to "./"). The place stood in is compared with the checked path
+        # before anything is written; rc 97 = it was not the checked folder.
         mt0=$(date +%s%N)
-        timeout 600 rsync -a --delete --exclude='.git' "$msrc/" "$mdst/" >>"$LOG" 2>&1; mrc=$?
+        # Third break pass (review 2026-12-10): a file system mounted over the folder after the check keeps the
+        # same path string, so the folder stood in is also compared by device and inode with the one that was judged
+        # (rc 97); and what the folder holds is judged again from inside, after everything else (rc 98: content with no
+        # marker arrived in between). A rename after entry keeps the sync in the judged folder, which is the intent.
+        ( cd -P -- "$mreal" 2>/dev/null && [ "$(pwd -P)" = "$mreal" ] && [ -n "$mid" ] && [ "$(stat -c %d:%i . 2>/dev/null)" = "$mid" ] || exit 97
+          [ -e ./.lbrain-source-mirror ] || [ -z "$(ls -A . 2>/dev/null)" ] || exit 98
+          : >./.lbrain-source-mirror
+          timeout 600 rsync -a --delete --exclude='.git' --exclude='/.lbrain-source-mirror' -- "$msreal/" ./ ) >>"$LOG" 2>&1; mrc=$?
         printf '[%s] source-mirror: %s -> %s rc=%s %sms\n' "$(date -Is)" "$msrc" "$mdst" "$mrc" \
           "$(( ($(date +%s%N) - mt0) / 1000000 ))" >>"$LOG" 2>&1
       done <"$LBHOME/source-mirror.conf"
@@ -170,7 +259,11 @@ refresh_index() {  # import any lair/memory edits + embed a SMALL stale backlog
         printf '[%s] epoch home: LOCK-UNOPENABLE: no shared box lock can be opened by uid %s (tried %s /run/lbrain /run/lock /tmp; fs.protected_regular?) — building under the PER-USER lock %s; install the shared directory: tmpfiles.d "d /run/lbrain 2770 root cell -"\n' \
           "$(date -Is)" "$(id -u)" "${LBRAIN_BUILD_LOCK:-<unset>}" "$lockf" >>"$LOG" 2>&1
       fi
-      if ! flock -n 9; then
+      # With one busy home on a box, a single non-blocking try can lose EVERY beat: measured 2026-12-07, one home
+      # deferred on every beat for a day and its epoch went 17 hours stale while another home held the lock.
+      # LBRAIN_BUILD_LOCK_WAIT is how many seconds a beat waits for the box lock; unset or 0 keeps the old behaviour
+      # (try once, defer). Keep it below the unit's start timeout minus the build timeout.
+      if ! flock -w "${LBRAIN_BUILD_LOCK_WAIT:-0}" 9; then
         printf '[%s] epoch home: %s; staged_captures=%s — another home is building on this box (lock %s held); deferred to a later beat\n' \
           "$(date -Is)" "${drift:-no source drift}" "$staged" "$lockf" >>"$LOG" 2>&1
         return 0
@@ -202,12 +295,19 @@ refresh_index() {  # import any lair/memory edits + embed a SMALL stale backlog
       printf '[%s] epoch home: %s; staged_captures=%s swept=%s — building delta epoch (sweeps the spool; box lock held, nice 19, idle io)\n' \
         "$(date -Is)" "${drift:-no source drift}" "$staged" "$swept" >>"$LOG" 2>&1
       local brc=0 bt0; bt0=$(date +%s)
-      nice -n 19 ionice -c 3 timeout "${LBRAIN_BUILD_TIMEOUT:-1800}" "$LB" epoch build >>"$LOG" 2>&1 || brc=$?
+      # --kill-after: the whole process group is KILLed 30 s after TERM, so no capture child of a killed build is
+      # still writing when its staging is swept below. timeout then returns 137, not 124, when the KILL was needed.
+      nice -n 19 ionice -c 3 timeout --kill-after=30 "${LBRAIN_BUILD_TIMEOUT:-1800}" "$LB" epoch build >>"$LOG" 2>&1 || brc=$?
       # A build that fails or is killed must say so (2026-11-23: nine hourly builds of one home were killed at the
       # timeout, nothing was logged, the unit reported success and the brain went 11 h stale).
-      if [ "$brc" -eq 124 ]; then
+      if [ "$brc" -eq 124 ] || [ "$brc" -eq 137 ]; then
         printf '[%s] epoch home: BUILD KILLED at the %ss timeout after %ss; CURRENT is unchanged and STALE; a .building folder is left behind. The home has outgrown the timeout: check its sources and exclude_path_markers\n' \
           "$(date -Is)" "${LBRAIN_BUILD_TIMEOUT:-1800}" "$(( $(date +%s) - bt0 ))" >>"$LOG" 2>&1
+        # A killed build's staging is swept here by the engine's own cleaner, which removes only staging whose builder
+        # is provably dead; --keep is set high so no finished epoch is pruned by this call. (2026-12-10: one home was
+        # killed at every beat for ten hours and each kill left 0.72 GB behind.)
+        timeout 120 "$LB" epoch prune --keep 1000 >>"$LOG" 2>&1 || \
+          printf '[%s] epoch home: the sweep after the killed build did not finish; staging may remain\n' "$(date -Is)" >>"$LOG" 2>&1
       elif [ "$brc" -ne 0 ]; then
         printf '[%s] epoch home: BUILD FAILED rc=%s after %ss; CURRENT is unchanged\n' "$(date -Is)" "$brc" "$(( $(date +%s) - bt0 ))" >>"$LOG" 2>&1
         # K-0030: a .failed copy newer than this build's start is the engine's refusal signal (epoch_build.py keeps the

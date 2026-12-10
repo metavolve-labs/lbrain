@@ -108,11 +108,10 @@ def full_text(home: Path, txid: str, meta: dict | None) -> str | None:
             data = None
     if data is None:
         return None
-    text = _decode_text(data)
     # Render UNCAPPED, then keep the NEWEST end (CSO condition 5): the renderer's own cap keeps the oldest turns,
     # which is right for a snapshot of how a session began and wrong for "what was decided before the boundary".
-    rendered = render_transcript_jsonl(text, cap=10 ** 12)
-    return keep_newest(rendered if rendered is not None else text)
+    rendered = render_transcript_jsonl(data, cap=10 ** 12)   # bytes in: rendered line by line, never decoded whole
+    return keep_newest(rendered if rendered is not None else _decode_text(data))
 
 
 FULL_TEXT_CAP = 1_000_000

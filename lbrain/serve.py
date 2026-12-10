@@ -730,6 +730,16 @@ def render_response(
     else:
         out.append(f"--- {len(hits)} {hits_label} ---\n")
     notice_chars = 0
+    # Zero bindings: records came back for a question and NONE of
+    # them binds on it. Say so plainly, ahead of the records, whatever the
+    # ambiguity gate decided — a near-miss tag per record is not a sentence
+    # a reader can act on, and silence reads as an answer.
+    if question and kept and not any(v is not None and v.verdict == "ADMISSIBLE" for _, v in kept):
+        zb = ("\u26a0\ufe0f No record in this result binds on the question \u2014 "
+              "nothing served below answers it. Treat their values as background only, "
+              "and re-query with the question's exact terms.\n")
+        out.append(zb)
+        notice_chars += len(zb)
     if gate:
         gn = GATE_NOTICE.format(near=near, kept=len(kept))
         out.append(gn)
