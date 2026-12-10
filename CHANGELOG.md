@@ -14,7 +14,7 @@ payload line by line. Measured on that session: peak 6.7 GB to 0.8 GB, the outpu
 - A killed build is certainly dead before anything is cleaned up (the process group is killed 30 s after the
   timeout's TERM), and its staging folder is then removed by the engine's own cleaner. Before, each killed build left
   its staging behind.
-- A source-mirror pair is refused unless its destination is provably a mirror, and the sync acts on the very folder
+- A source-mirror pair is refused unless its destination is new, empty or already marked as a mirror, and the sync acts on the very folder
   that was checked (resolved path, device and inode compared, CR line endings and TAB-separated paths handled).
 - `LBRAIN_BUILD_LOCK_WAIT` is an optional wait for the box build lock (default 0: unchanged).
 
