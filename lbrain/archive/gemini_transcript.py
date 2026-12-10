@@ -8,10 +8,25 @@ semantic archival. Returns None when the text is not a Gemini transcript.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Iterator
+
+from ._lines import iter_lines
 
 
-def render_gemini_transcript_jsonl(text: str, *, cap: int = 1_000_000) -> str | None:
+def _dict_rows(src) -> Iterator[dict[str, Any]]:
+    for line in iter_lines(src):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def render_gemini_transcript_jsonl(text: str | bytes, *, cap: int = 1_000_000) -> str | None:
     """Render a Gemini CLI transcript JSONL to readable markdown dialogue turns.
 
     What is kept:
@@ -30,41 +45,26 @@ def render_gemini_transcript_jsonl(text: str, *, cap: int = 1_000_000) -> str | 
     Returns None if the payload is not a valid Gemini CLI session transcript,
     allowing fallback to other format handlers or extractive processing.
     """
-    if not text or not text.strip():
-        return None
-
-    rows: list[dict[str, Any]] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except (ValueError, TypeError):
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-
-    if not rows:
-        return None
-
-    # Require explicit Gemini session header on the first row
-    r0 = rows[0]
-    if not (
-        isinstance(r0, dict)
-        and "sessionId" in r0
-        and ("projectHash" in r0 or "startTime" in r0 or "kind" in r0)
-    ):
-        return None
-
-    # Ensure at least one substantive dialogue turn exists
-    if not any(r.get("type") in ("user", "gemini") for r in rows):
+    # Two streaming passes, no list of every parsed row: a transcript can be hundreds of megabytes.
+    first = True
+    has_turn = False
+    for row in _dict_rows(text):
+        if first:
+            first = False
+            # Require explicit Gemini session header on the first row
+            if not ("sessionId" in row and ("projectHash" in row or "startTime" in row or "kind" in row)):
+                return None
+        # Ensure at least one substantive dialogue turn exists
+        if row.get("type") in ("user", "gemini"):
+            has_turn = True
+            break
+    if first or not has_turn:
         return None
 
     out: list[str] = []
     used = 0
 
-    for row in rows:
+    for row in _dict_rows(text):
         kind = row.get("type")
         piece = ""
         raw_ts = str(row.get("timestamp") or "")

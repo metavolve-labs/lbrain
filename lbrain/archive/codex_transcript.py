@@ -1,10 +1,13 @@
 """Candidate visible-turn normalization for Codex rollouts (pure function)."""
+from __future__ import annotations
+
 import json
 
+from ._lines import iter_lines
 
-def render_codex_transcript_jsonl(text: str, *, cap: int = 1_000_000) -> str | None:
-    rows=[]
-    for line in text.splitlines():
+
+def _dict_rows(src):
+    for line in iter_lines(src):
         if not line.strip():
             continue
         try:
@@ -12,15 +15,25 @@ def render_codex_transcript_jsonl(text: str, *, cap: int = 1_000_000) -> str | N
         except (ValueError,TypeError):
             continue
         if isinstance(row,dict):
-            rows.append(row)
+            yield row
+
+
+def render_codex_transcript_jsonl(text: str | bytes, *, cap: int = 1_000_000) -> str | None:
+    # Two streaming passes, no list of every parsed row: a rollout can be hundreds of megabytes.
     # Require the producer's explicit session header, not a guessed filename or
     # arbitrary JSON containing role/message keys. Never treat plain text as JSONL.
-    if not rows or rows[0].get('type') != 'session_meta' or not isinstance(rows[0].get('payload'),dict) or not rows[0]['payload'].get('id'):
-        return None
-    if not any(row.get('type')=='response_item' for row in rows):
+    first=True; has_item=False
+    for row in _dict_rows(text):
+        if first:
+            first=False
+            if row.get('type') != 'session_meta' or not isinstance(row.get('payload'),dict) or not row['payload'].get('id'):
+                return None
+        if row.get('type')=='response_item':
+            has_item=True; break
+    if first or not has_item:
         return None
     out=[]; used=0
-    for row in rows:
+    for row in _dict_rows(text):
         kind=row.get('type');piece=''
         if kind=='compacted':
             piece='## compact_boundary '+str(row.get('timestamp') or '')[:19]

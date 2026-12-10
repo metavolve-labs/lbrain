@@ -316,7 +316,7 @@ SNAPSHOT_SYSTEM = (
 )
 
 
-def make_snapshot(text: str, cfg, *, model: str | None = None, force_extractive: bool = False) -> str:
+def make_snapshot(text: str | bytes, cfg, *, model: str | None = None, force_extractive: bool = False) -> str:
     """Structured-bullet snapshot of a session.
 
     Uses the configured LLM (Gemini/OpenAI) when a key is available; falls back to a
@@ -329,6 +329,8 @@ def make_snapshot(text: str, cfg, *, model: str | None = None, force_extractive:
     rendered = render_transcript_jsonl(text)
     if rendered is not None:
         text = rendered
+    elif not isinstance(text, str):
+        text = _decode_text(text)   # not a transcript: the whole payload as text, as before
     if force_extractive:
         return _extractive_snapshot(text)
     provider = getattr(cfg, "embedding_provider", "gemini")
@@ -393,7 +395,7 @@ def _llm_snapshot(text: str, key: str, provider: str, model: str | None) -> str:
         return r.json()["choices"][0]["message"]["content"].strip()
 
 
-def render_transcript_jsonl(text: str, *, cap: int = 1_000_000) -> str | None:
+def render_transcript_jsonl(text: str | bytes, *, cap: int = 1_000_000) -> str | None:
     """Increment 3 (2026-09-16): turn a Claude Code session transcript (JSONL rows with ``type`` user/assistant/system)
     into readable markdown turns for snapshotting. Returns None when the text is not such a transcript, so every other
     payload takes the unchanged path.
@@ -421,10 +423,19 @@ def render_transcript_jsonl(text: str, *, cap: int = 1_000_000) -> str | None:
             return codex
     except ImportError:
         pass
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    if len(lines) < 2:
+    # Streamed (2026-12-10): no list of every line; a transcript can be hundreds of megabytes.
+    from ._lines import iter_lines
+
+    def _lines():
+        return (ln for ln in iter_lines(text) if ln.strip())
+
+    probe = []
+    for ln in _lines():
+        probe.append(ln)
+        if len(probe) == 20:
+            break
+    if len(probe) < 2:
         return None
-    probe = lines[:20]
     parsed = 0
     for ln in probe:
         if not ln.lstrip().startswith("{"):
@@ -440,7 +451,7 @@ def render_transcript_jsonl(text: str, *, cap: int = 1_000_000) -> str | None:
     out: list[str] = []
     used = 0
     truncated = False
-    for ln in lines:
+    for ln in _lines():
         try:
             d = json.loads(ln)
         except Exception:
@@ -590,12 +601,14 @@ class Archiver:
             tags.update({str(k): str(v) for k, v in extra_tags.items()})
 
         txid = self.transport.put(payload_env, tags)
+        del payload_env   # the encrypted copy is on disk; do not hold it through the snapshot
         # The wrapped DEK is stored LOCALLY ONLY — this is the deletable half of crypto-shred.
         self.keystore.put(txid, key_env)
         self._check_float(txid)
 
-        text = _decode_text(payload)
-        snapshot = make_snapshot(text, self.cfg, model=snapshot_model, force_extractive=force_extractive)
+        # The payload goes to the snapshot as BYTES: a transcript is rendered line by line, never decoded whole (a
+        # 724 MB session cost 6.7 GB that way and its capture was throttled to a stop by a 3 GB service ceiling).
+        snapshot = make_snapshot(payload, self.cfg, model=snapshot_model, force_extractive=force_extractive)
 
         # 1. THE RECORD FIRST: payload, key, row and text index are committed before anything slow. A process that dies
         #    while embedding (seconds, for a local model; a harness cancelling its SessionEnd hook is enough) leaves a
