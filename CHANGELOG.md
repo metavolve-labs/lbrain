@@ -22,6 +22,10 @@ payload line by line. Measured on that session: peak 6.7 GB to 0.8 GB, the outpu
 on every build, the first included. `--confirm-source-removed` is for a root that is gone: it is refused for a root
 still present on disk, and the hollow refusal no longer suggests it.
 
+**The recall-first hook's warning reaches the model.** In warn mode the reminder went to stderr, which with exit 0
+reaches no request the model sees, so only the person at the terminal read it. Warn mode now also prints the
+reminder as additional context beside the tool call. It decides no permission; block mode is unchanged.
+
 **Serving says when no record answers the question.** When a question keeps records and none of them is admissible
 as an answer, the served block opens with one sentence saying so.
 
