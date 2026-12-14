@@ -4,6 +4,8 @@
 
 - Removed an unused bundled module.
 - CI and the release workflow run one more repository check on the tree and on the built wheel and sdist.
+- Ed25519 private keys are redacted before indexing: the one-line PKCS#8 body, and a raw key in base64 or base64url
+  next to an "ed25519" marker. An Ed25519 public key next to the marker is redacted too; the two have the same shape.
 
 ## 0.1.14 — 2026-12-10
 

@@ -467,6 +467,8 @@ SECRET_SAMPLES = [   # one planted sample per _SECRET_PATTERNS entry, in order; 
     ("ghp_" + "A1b2C3d4E5" * 4, "ghp_" + "A1b2C3d4E5" * 4),
     ("xoxb-1234567890-abcdefghij", "xoxb-1234567890-abcdefghij"),
     ("AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+    ("MC4CAQAwBQYDK2VwBCIEI" + "Kp/w+" * 5, "Kp/w+" * 5),
+    ("ed25519 private key: Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/R=", "Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/Qx/R="),
     ("Zx9" * 16, "Zx9" * 16),
 ]
 PEM_BLOCK = ("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MaHk/q1w\n"
