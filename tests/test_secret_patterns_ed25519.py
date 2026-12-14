@@ -45,3 +45,12 @@ def test_a_raw_key_near_an_ed25519_marker_is_redacted_in_both_alphabets():
 def test_text_without_a_key_is_unchanged():
     line = "the agent signs with ed25519; fingerprint ed25519:0ae89176b4bd7cb74fe6decd7602229b"
     assert identity.redact_secrets(line) == line
+
+
+def test_a_public_key_near_the_marker_is_redacted_too():
+    """Known and intended: a public key has the same shape as a raw private key, so it goes as well."""
+    pub = Ed25519PrivateKey.generate().public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    b64u = base64.urlsafe_b64encode(pub).decode().rstrip("=")
+    line = '{"alg": "Ed25519", "public_key": "' + b64u + '"}'
+    out = identity.redact_secrets(line)
+    assert b64u not in out and "Ed25519" in out
