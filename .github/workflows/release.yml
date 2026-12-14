@@ -123,6 +123,13 @@ jobs:
       - run: pip install build twine
       - run: python -m build
       - run: python -m twine check dist/*
+      - name: The built wheel and sdist pass the maintainers' deny list
+        # The same check CI runs on the tree, on the exact files that would be uploaded. A hit, or no list, stops the
+        # release here, before the upload job can run.
+        env:
+          IP_DENY_LIST: ${{ secrets.IP_DENY_LIST }}
+          IP_DENY_MIN_ENTRIES: "30"
+        run: python3 scripts/check_ip_deny.py --dist dist/*.whl dist/*.tar.gz
 
       - name: The framework docs must actually be in the wheel
         # A wheel built before the packaging fix had ZERO lbrain.framework entries
