@@ -196,6 +196,13 @@ _SECRET_PATTERNS = (
     (_re.compile(r"\bgh[pousr]_" + _tok(r"A-Za-z0-9") + "{20,}"), lambda m: "[REDACTED]"),
     (_re.compile(r"\bxox[abprs]-" + _tok(r"A-Za-z0-9\-") + "{10,}"), lambda m: "[REDACTED]"),
     (_re.compile(r"\bAKIA" + _tok(r"0-9A-Z") + "{16,}"), lambda m: "[REDACTED]"),
+    # Ed25519 private keys (2026-12-14): the PKCS#8 body on one line (its DER prefix is fixed: MC4CAQAwBQYDK2VwBCIEI...), and a
+    # raw 32-byte key in base64 or base64url (43-44 characters) near an "ed25519" marker. Standard base64 carries '/', which the
+    # long-token rule below does not count, so a raw key could otherwise survive in pieces. A public key next to the marker
+    # goes too: the two have the same shape, and over-redacting a public key costs nothing.
+    (_re.compile(r"MC4CAQAwBQYDK2VwBCIEI[A-Za-z0-9+/_\-]{20,}={0,2}"), lambda m: "[REDACTED]"),
+    (_re.compile(r"(?P<mark>(?<![A-Za-z0-9])ed25519(?![0-9])[^\n]{0,40}?)(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{42,44}={0,2}(?![A-Za-z0-9+/_\-])", _re.I),
+     lambda m: f"{m.group('mark')}[REDACTED]"),
     (_re.compile(_tok(r"A-Za-z0-9_\-+") + "{40,}={0,2}"), lambda m: "[REDACTED]"),   # long opaque token
 )
 _REASON_CAP = 200
