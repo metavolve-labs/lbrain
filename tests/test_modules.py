@@ -37,10 +37,10 @@ def _mod(tmp_path: Path, manifest: str = MANIFEST, record: str = GOOD_RECORD) ->
 
 
 class TestBundled:
-    def test_role_continuity_loads_and_validates(self):
-        m = modules.get("role-continuity")
-        assert m.questions, "a module with no questions has nothing to offer"
-        assert modules.validate(m.root) == []
+    def test_the_engine_bundles_no_module(self):
+        assert modules.discover() == []
+        with pytest.raises(ValueError, match="no module named"):
+            modules.get("any-module")
 
     def test_every_bundled_module_validates(self):
         """The rules apply hardest to what we ship ourselves."""
@@ -96,9 +96,9 @@ class TestManifest:
         root = _mod(tmp_path, manifest=MANIFEST.replace('"2026-08-17"', '"August 2026"'))
         assert any("authored" in p for p in modules.validate(root))
 
-    def test_get_names_what_is_available(self):
-        with pytest.raises(ValueError, match="role-continuity"):
-            modules.get("no-such-module")
+    def test_get_names_what_is_available(self, tmp_path):
+        with pytest.raises(ValueError, match="t"):
+            modules.get("no-such-module", extra=_mod(tmp_path).parent)
 
 
 class TestAModuleMayNotClaimToHaveSeenAnything:
@@ -167,7 +167,7 @@ class TestAModuleCannotRun:
 
 class TestInstall:
     def test_writes_the_questions(self, tmp_path):
-        m = modules.get("role-continuity")
+        m = modules.load(_mod(tmp_path / "src"))
         written = modules.install(m, tmp_path)
         assert written
         assert all(p.exists() for p in written)
@@ -175,7 +175,7 @@ class TestInstall:
     def test_never_overwrites_an_answered_file(self, tmp_path):
         """The module exists to produce the user's records — replacing one is
         deleting exactly the thing it was for."""
-        m = modules.get("role-continuity")
+        m = modules.load(_mod(tmp_path / "src"))
         modules.install(m, tmp_path)
         target = (tmp_path / m.name / "questions" / m.questions[0].name)
         target.write_text("MY ANSWER", encoding="utf-8")
@@ -190,15 +190,14 @@ class TestInstall:
 
 
 class TestPackaging:
-    def test_role_continuity_is_not_in_the_free_wheel(self):
-        """The free base ships. The continuity layer does not (Tad). The
-        module stays in the source tree for the bundled tests."""
+    def test_the_wheel_carries_no_bundled_module(self):
+        """lbrain/modules ships its code only; no module folder rides in the wheel."""
         dists = sorted(Path(__file__).resolve().parents[1].glob("dist/*.whl"))
         if not dists:
             pytest.skip("no wheel built")
         names = zipfile.ZipFile(dists[-1]).namelist()
-        assert not any("role-continuity" in n for n in names), \
-            "the free wheel carries role-continuity"
+        assert not [n for n in names if n.startswith("lbrain/modules/") and n != "lbrain/modules/__init__.py"], \
+            "the wheel carries a bundled module"
 
 
 class TestTheNameIsAWritePath:

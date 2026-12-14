@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Removed an unused bundled module.
+- CI and the release workflow run one more repository check on the tree and on the built wheel and sdist.
+
 ## 0.1.14 — 2026-12-10
 
 A fix release.

@@ -16,6 +16,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: IP boundary
         run: bash scripts/check-ip-boundary.sh
+      - name: Maintainers' deny list
+        # The list is a repository secret, never in the tree. It fails closed: no list, or fewer entries than the
+        # floor, fails the job. A pull request from a fork gets no secrets, so a maintainer re-runs it from a branch here.
+        env:
+          IP_DENY_LIST: ${{ secrets.IP_DENY_LIST }}
+          IP_DENY_MIN_ENTRIES: "30"
+          FROM_FORK: ${{ github.event.pull_request.head.repo.fork }}
+        run: |
+          if [ -z "$IP_DENY_LIST" ] && [ "$FROM_FORK" = "true" ]; then
+            echo "::error::This pull request comes from a fork, which receives no repository secrets. A maintainer must push the branch to this repository and re-run the checks there."
+            exit 1
+          fi
+          python3 scripts/check_ip_deny.py
 
   model:
     # Downloads the local embedding model once per cache key, with retries, so the test matrix never races four

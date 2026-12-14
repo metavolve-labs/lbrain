@@ -73,10 +73,6 @@ packages = ["lbrain", "lbrain.archive", "lbrain.framework", "lbrain.modules", "l
 "lbrain.framework" = ["*.md"]
 # The tokenizer's vocabulary, so a first build fetches nothing for it (see lbrain/vocab/README.txt).
 "lbrain.vocab" = ["*"]
-# role-continuity stays in the source tree. It is not in the free wheel.
-# Tad: the free base ships; the continuity layer does not.
-[tool.setuptools.exclude-package-data]
-"lbrain.modules" = ["role-continuity/*", "role-continuity/*/*"]
 
 [project.urls]
 Homepage = "https://lbrain.ai"

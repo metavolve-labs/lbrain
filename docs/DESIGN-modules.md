@@ -43,8 +43,8 @@ the module goes quiet because the corpus it provoked outgrew it.
 
 ```toml
 [module]
-name = "role-continuity"          # slug, matches the directory
-title = "Role continuity"
+name = "example-module"           # slug, matches the directory
+title = "Example module"
 version = "0.1.0"
 authored = "2026-08-17"           # ISO. a module is copied; a date must ride inside it
 description = "..."
