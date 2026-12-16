@@ -599,6 +599,7 @@ def pointer_lines(home: Path, cfg, *, hours: float = 24.0, now: datetime | None 
         t, meta, m, receipt = max(group, key=lambda e: (e[0], int(e[2].get("size") or 0)))
         sid = str(m.get("session_id") or m.get("sha256") or "")
         at = str(m.get("captured_at") or "")
+        hint = "ask recall or query about"
         snapshot, state, row = "", "", None
         if receipt and receipt.get("txid") and db is not None:
             txid = str(receipt["txid"])
@@ -628,8 +629,10 @@ def pointer_lines(home: Path, cfg, *, hours: float = 24.0, now: datetime | None 
                 except OSError:
                     pass
             else:
-                state = (f"{n_arch} chunks, deep recall only (index_captured_snapshots is off or not yet built): "
-                         "use lbrain recall")
+                status = ("on; no ordinary chunks in this index" if
+                          getattr(cfg, "index_captured_snapshots", False) else "off")
+                state = f"{n_arch} chunks, deep recall only (index_captured_snapshots is {status})"
+                hint = "try topic recall about"
         elif receipt:
             state = "published, but the current epoch could not be read"
         else:
@@ -640,7 +643,7 @@ def pointer_lines(home: Path, cfg, *, hours: float = 24.0, now: datetime | None 
                 snapshot = ""
         terms = top_terms(redact_secrets(snapshot), 5, fts_db=db)
         more = f" (+{len(group) - 1} earlier capture(s) of this session)" if len(group) > 1 else ""
-        line = (f"captured session {_short(sid)} ({_when(at)}): {state}; ask recall or query about: "
+        line = (f"captured session {_short(sid)} ({_when(at)}): {state}; {hint}: "
                 + (", ".join(terms) if terms else "(no terms: empty snapshot)") + more)
         lines.append(redact_secrets(line))
     return lines

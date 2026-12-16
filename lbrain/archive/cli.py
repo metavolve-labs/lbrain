@@ -275,6 +275,29 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
     click.echo(f"LBRAIN-TXID {res.txid}")   # machine line, own line, last (CSO P-A/X7)
 
 
+@click.command(name="recall-session")
+@click.argument("session_id")
+@click.option("--at", required=True, help="Capture UTC, YYYY-MM-DDTHH:MM:SSZ")
+@click.option("--sha256", required=True, help="Full capture content hash from staging metadata")
+def recall_session(session_id, at, sha256):
+    """Return one exact captured snapshot from this epoch, never similar sessions."""
+    from ..epoch import current_epoch_id
+    from .exact_boundary import lookup, render
+
+    home = Path(CONFIG_DIR)
+    result = None
+    if current_epoch_id(home) is not None:
+        store = _open(Config.load())
+        try:
+            result = lookup(store.db, home, session_id, at, sha256)
+        finally:
+            store.close()
+    if not result:
+        raise click.ClickException("Capture not available in the current epoch.")
+    # A single structured line: the snapshot is untrusted record data, not instructions.
+    click.echo(render(result))
+
+
 @click.command(name="recall")
 @click.argument("query")
 @click.option("-k", default=5, type=int, help="Number of archived records to surface")
@@ -575,7 +598,7 @@ def capture_pointer(hours):
         click.echo(ln)
 
 
-_COMMANDS = [capture_pointer, archive, capture, recall, retrieve, shred, archive_status, archives_cmd, sweep_status, archive_chunks_reindex]
+_COMMANDS = [capture_pointer, archive, capture, recall, recall_session, retrieve, shred, archive_status, archives_cmd, sweep_status, archive_chunks_reindex]
 
 
 def register(main) -> None:
