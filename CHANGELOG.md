@@ -6,6 +6,11 @@
 - CI and the release workflow run one more repository check on the tree and on the built wheel and sdist.
 - Ed25519 private keys are redacted before indexing: the one-line PKCS#8 body, and a raw key in base64 or base64url
   next to an "ed25519" marker. An Ed25519 public key next to the marker is redacted too; the two have the same shape.
+- `lbrain recall-session <session id> --at <UTC> --sha256 <hash>` returns one exact captured snapshot from the current
+  epoch, or says it is not available. `lbrain recall` is a semantic search: given a session id it returns the nearest
+  records, which may belong to another session. The first output line carries the snapshot's length and hash.
+- The session-start pointer for a captured session no longer says "use lbrain recall" when its snapshot is not in the
+  ordinary index; it says whether `index_captured_snapshots` is off, or on with no chunks yet.
 
 ## 0.1.14 — 2026-12-10
 
