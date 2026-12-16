@@ -11,6 +11,10 @@
   records, which may belong to another session. The first output line carries the snapshot's length and hash.
 - The session-start pointer for a captured session no longer says "use lbrain recall" when its snapshot is not in the
   ordinary index; it says whether `index_captured_snapshots` is off, or on with no chunks yet.
+- `lbrain recall-session ... --boundary-stdin` reads the session transcript on stdin, checks its captured prefix against
+  the archived length and hash, and returns a one-line receipt for the turns since the previous compaction marker. The
+  stored snapshot of a long session is a preview of its opening, so two captures of one session could return the same
+  text. `--page N` adds one hashed page of the visible turns; no body is printed without it.
 
 ## 0.1.14 — 2026-12-10
 

@@ -279,23 +279,44 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
 @click.argument("session_id")
 @click.option("--at", required=True, help="Capture UTC, YYYY-MM-DDTHH:MM:SSZ")
 @click.option("--sha256", required=True, help="Full capture content hash from staging metadata")
-def recall_session(session_id, at, sha256):
+@click.option("--boundary-stdin", is_flag=True,
+              help="Use authorized JSONL on stdin; verify captured prefix and return a range receipt only.")
+@click.option("--page", type=click.IntRange(min=1), default=None,
+              help="With --boundary-stdin: one numbered UTF-8 page of visible turns (1-based, ~8 KiB).")
+def recall_session(session_id, at, sha256, boundary_stdin, page):
     """Return one exact captured snapshot from this epoch, never similar sessions."""
     from ..epoch import current_epoch_id
     from .exact_boundary import lookup, render
 
+    if page is not None and not boundary_stdin:
+        raise click.UsageError("--page requires --boundary-stdin.")
+
     home = Path(CONFIG_DIR)
     result = None
     if current_epoch_id(home) is not None:
-        store = _open(Config.load())
+        cfg = Config.load()
+        store = _open(cfg)
         try:
             result = lookup(store.db, home, session_id, at, sha256)
+            if result and boundary_stdin:
+                from .capture_range import project
+                stream = click.get_binary_stream("stdin")
+                result = None if stream.isatty() else project(store.db, home, cfg, result, stream)
         finally:
             store.close()
     if not result:
+        if boundary_stdin:
+            raise click.ClickException("Boundary not available; verify the exact source, cut, and local policy.")
         raise click.ClickException("Capture not available in the current epoch.")
     # A single structured line: the snapshot is untrusted record data, not instructions.
-    click.echo(render(result))
+    if boundary_stdin:
+        from .capture_range import response
+        packet = response(result, page)
+        if packet is None:
+            raise click.UsageError("Page outside the verified projection.")
+        click.get_binary_stream("stdout").write(packet)
+    else:
+        click.echo(render(result))
 
 
 @click.command(name="recall")
