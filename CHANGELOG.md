@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `lbrain whoami` checks membership against the organisation's signed revocation list when the optional `lbrain-teams` package is present. A revoked record reads FAILS with the revocation date and reason. A list that is missing, unreadable or older than one already accepted reads FAILS. With no list ever accepted the result is unchanged. An `lbrain-teams` too old to check revocation reads "claimed, evidence not reachable": update `lbrain-teams` before this engine version.
 - Removed an unused bundled module.
 - CI and the release workflow run one more repository check on the tree and on the built wheel and sdist.
 - Ed25519 private keys are redacted before indexing: the one-line PKCS#8 body, and a raw key in base64 or base64url

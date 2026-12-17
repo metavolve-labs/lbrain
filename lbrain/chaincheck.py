@@ -6,12 +6,15 @@ directory, and verifies them now with the same function the install tool uses. I
 never a bare "chain-verified":
 
   verified now              the record verifies under the pinned root, its member_public_key equals the claimed
-                            address, and today is inside issued..expires; the detail carries the expiry and the
-                            time of the check
+                            address, today is inside issued..expires, and the record is not revoked as of the
+                            accepted revocation list serial (or no list has been accepted); the detail carries the
+                            expiry, the time of the check and, once a list is accepted, its serial
   claimed, evidence not reachable   the records directory is missing, holds no record for the name, or the verifier
-                            (lbrain_teams) is not importable; a FLAG for a seat gate, never a pass
-  FAILS                     a record exists and does NOT verify, or names a different key, or is outside its term;
-                            a seat gate treats this as a refusal
+                            (lbrain_teams) is not importable or is too old to check revocation; a FLAG for a seat
+                            gate, never a pass
+  FAILS                     a record exists and does NOT verify, or names a different key, or is outside its term,
+                            or is revoked, or the revocation list cannot be read or is older than one already
+                            accepted; a seat gate treats this as a refusal
 
 What it still cannot prove, said in `limits`: a verified record proves the NAME is a member and which public key
 belongs to it; it does not prove the process asking holds the matching private key (that needs a signed challenge,
@@ -150,7 +153,28 @@ def check(name: str, address: str, records_dir: str | Path | None = None, today:
         out["state"] = STATE_FAILS; out["detail"] = "record dates unreadable"; return out
     if not (issued <= today <= expires):
         out["state"] = STATE_FAILS; out["detail"] = f"outside term {m.issued}..{m.expires}"; out["expires"] = m.expires; return out
+    # Use the package's shared list and serial policy, but only keys from the
+    # chain verified above. An optional local chain is not a new trust anchor.
+    try:
+        from lbrain_teams.cli import load_revocations
+        from lbrain_teams.revocation import check as check_revocation
+    except ImportError:
+        out["detail"] = "revocation verifier unavailable; update lbrain-teams"
+        return out
+    try:
+        status = check_revocation(m, load_revocations(m.org), org_chain.usable_keys(), today=today)
+        phrase = status.phrase if status.serial is not None else ""
+    except MembershipError as e:
+        out["state"] = STATE_FAILS
+        out["detail"] = " ".join(str(e).splitlines())[:512]
+        return out
+    except Exception as e:
+        out["state"] = STATE_FAILS
+        out["detail"] = f"revocation check failed ({type(e).__name__})"
+        return out
     out["state"] = STATE_VERIFIED
     out["expires"] = m.expires
     out["detail"] = f"member of {org} under the pinned root; record {rec_path.name}; expires {m.expires}; checked {checked_at}"
+    if phrase:
+        out["detail"] += "; " + phrase
     return out
