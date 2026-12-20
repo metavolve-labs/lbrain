@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A relative `captured_snapshots_root` is now joined to the home, never to the current folder, by every reader
+  (`lbrain shred`, `lbrain epoch build` and the config), so a shred and a build run from different folders use the
+  same root and the shred sticks. When the old reading (the current folder) names a different folder that exists,
+  `lbrain shred` and `lbrain epoch build` print one line naming both folders (the build also puts it in its report
+  as `captures_root_moved`); nothing is moved.
 - **A shred now sticks against a staged capture of the same record.** On an epoch home `lbrain shred` refuses to
   remove the key, and a staged payload of the shredded record could be archived again by a later build. `lbrain shred`
   now always writes its tombstone (`<captures root>/.shredded/<txid>`, holding only the id and the time), creating the
