@@ -177,6 +177,47 @@ def guard_real_install():
     )
 
 
+# --- the refusal log stays in the test folder (K-0915, 2026-12-20) ------------
+# `write_gates._log_refusal` appends to `Path.home() / ".lbrain-refusals.log"`, the
+# USER's home, not LBRAIN_HOME, so the home isolation above never covered it: an
+# in-process gate refusal in a test appended a /tmp line to the operator's real
+# log (six lines on 2026-12-10, thirteen on 2026-12-20 during K-0914), where it
+# reads as a real refusal to whoever counts that log. The lever is the narrowest
+# one that works: `write_gates` sees a Path whose `home()` names this test's folder
+# whenever the process HOME is still the real user home. A test that points HOME
+# somewhere itself (the gate tests do, to read the log) keeps its own folder, as
+# before. HOME is NOT changed for every test: subprocesses would lose the user's
+# site packages.
+# NOT COVERED: a subprocess does not see this patch. A test that runs the CLI in a
+# subprocess AND expects a gate refusal there must pass its own HOME in `env`.
+_REAL_USER_HOME = Path.home()
+
+
+@pytest.fixture(autouse=True)
+def _refusal_log_in_the_test_folder(tmp_path, monkeypatch):
+    import lbrain.write_gates as write_gates
+
+    base = type(Path())
+    real = _REAL_USER_HOME.resolve()
+    here = tmp_path / "refusals-home"
+
+    class _TestPath(base):
+        @classmethod
+        def home(cls):
+            h = base.home()                 # follows HOME, as Path.home() does
+            try:
+                same = h.resolve() == real
+            except OSError:
+                same = False
+            if not same:
+                return h
+            here.mkdir(parents=True, exist_ok=True)
+            return cls(here)
+
+    monkeypatch.setattr(write_gates, "Path", _TestPath)
+    return here / ".lbrain-refusals.log"
+
+
 # --- cold-CI embed shim (see tests/_coldembed.py for the contract) -----------
 # Autouse so every test file's epoch builds work cold: staging `embed` stages
 # inside epoch_build.build fill deterministic vectors instead of invoking the
