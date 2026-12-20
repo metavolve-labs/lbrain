@@ -1343,6 +1343,8 @@ def build(
     # inventory, its deletion manifest, its collapse check and its coverage -- exactly when the switch is on.
     captures_on = bool(getattr(cfg, "index_captured_snapshots", False))
     captures_root = _captures_root(home, cfg)
+    if captures_root is not None:   # K-0916 (CSO 06:32Z): the root this build used, named; `lbrain shred` names its own
+        report["captures_root"] = os.path.abspath(str(captures_root))
     from .config import captures_root_moved_line
     moved = captures_root_moved_line(home, getattr(cfg, "captured_snapshots_root", "") or "")
     if moved:   # K-0916: a home that relied on the old (current-folder) reading is named, never moved in silence

@@ -28,6 +28,8 @@ intent from the tombstone `lbrain shred` writes (<captures root>/.shredded/<txid
       the home, and the build reads it; the build names the existing folder the old reading gave
   T15 (K-0916) one reading for shred, build and Config from any folder; the moved line fires only when the old
       reading is an existing, other folder, and the shred command prints it
+  T16 (K-0916, CSO 06:32Z) shred and the build each NAME the absolute root they used: with a "~" root under two HOMEs
+      the two names differ and each is printed (shred in its lines, the build in its report and its command output)
 """
 import hashlib
 import json
@@ -565,11 +567,13 @@ def test_t14_a_relative_root_shred_from_one_folder_and_build_from_another_leave_
     assert "is relative: it now names" not in text, text          # no old folder where the shred ran: no line
     found = sorted(p for p in tmp_path.rglob(txid) if p.parent.name == TOMBSTONE_DIR)
     assert found == [home / "caps" / TOMBSTONE_DIR / txid]           # ONE tombstone, under the home
+    assert f"captures root: {home / 'caps'} " in " ".join(text.split()), text   # the shred names the root it used
 
     rep = eb.build(home, Config.load(), lbrain_bin=_bin(tmp_path), keep=5, delta=True)
     sw = rep["sweep"]
     assert rep["published"] and sw["shredded"] == 1 and sw["swept"] == 0, sw   # the build read that tombstone
     assert not _payload(meta).exists() and json.loads(sweep_receipt_path(meta).read_text())["shredded"] is True
+    assert rep["captures_root"] == str(home / "caps")                  # the build names the root it used: the same one
     moved = rep["captures_root_moved"]                                 # and named the folder the old reading gave
     assert str(home / "caps") in moved and str(build_dir / "caps") in moved
     assert list((build_dir / "caps").iterdir()) == []                  # nothing was written there
@@ -607,3 +611,45 @@ def test_t15_the_moved_line_fires_only_for_an_existing_other_folder(tmp_path, mo
     text = " ".join((out.stdout + out.stderr).split())
     assert f"now names {h2 / 'caps'}" in text and f"not {elsewhere / 'caps'}" in text, text
     assert (h2 / "caps" / TOMBSTONE_DIR / ("Q" * 43)).is_file() and list((elsewhere / "caps").iterdir()) == []
+
+
+# ------------------------------------------------------------------------------------------------------------ T16
+# K-0916 (CSO 2026-12-20T06:32Z): "~" is left as it is (it follows the HOME of the process that reads it), so a shred
+# and a build under two HOMEs read two roots. Each NAMES the absolute root it used, so that shows on the first run.
+
+def test_t16_shred_and_the_build_each_name_the_root_they_used_so_two_homes_show(tmp_path, monkeypatch):
+    import site
+    from click.testing import CliRunner
+    from lbrain import cli as lcli
+    from lbrain.config import Config
+    usersite = site.getusersitepackages()                        # read BEFORE any HOME change
+    home = tmp_path / "lbrain-home"; src = tmp_path / "src"; src.mkdir(); home.mkdir(exist_ok=True)
+    (src / "a.md").write_text("# doc\n\nhello two homes\n")
+    (home / "config.toml").write_text(f'db_path = "{home}/brain.db"\nembedding_provider = "local"\nembedding_dim = 384\n'
+                                      f'captured_snapshots_root = "~/caps"\nsources = [\n  "{src}",\n]\n')
+    monkeypatch.setenv("LBRAIN_ARCHIVE_PASSPHRASE", "e2e-pass"); monkeypatch.delenv("LBRAIN_SEAT", raising=False)
+    a = tmp_path / "home-a"; b = tmp_path / "home-b"; a.mkdir(); b.mkdir()
+    pypath = os.pathsep.join([str(REPO), usersite])
+    stage_bin = tmp_path / "lbrain-bin-usersite"                 # the stage children keep the user site under HOME=b
+    stage_bin.write_text(f"#!/bin/bash\nexec env PYTHONPATH={pypath} {sys.executable} -m lbrain.cli \"$@\"\n")
+    stage_bin.chmod(0o755)
+
+    # the shred, under HOME=a, by the real command: it names a/caps and its tombstone is there
+    txid = "Q" * 43
+    out = subprocess.run([sys.executable, "-m", "lbrain.cli", "shred", "--txid", txid, "--yes"], cwd=tmp_path,
+                         env={**os.environ, "LBRAIN_HOME": str(home), "HOME": str(a), "PYTHONPATH": pypath},
+                         capture_output=True, text=True)
+    text = " ".join((out.stdout + out.stderr).split())
+    assert f"captures root: {a / 'caps'} (the tombstone for {txid} is under it)" in text, text
+    assert (a / "caps" / TOMBSTONE_DIR / txid).is_file()
+
+    # the build, under HOME=b: its report names b/caps, an absolute path that is not the shred's
+    monkeypatch.setenv("HOME", str(b))
+    rep = eb.build(home, Config.load(), lbrain_bin=str(stage_bin), keep=5, delta=False)
+    assert rep["published"] and rep["captures_root"] == str(b / "caps") != str(a / "caps")
+    assert os.path.isabs(rep["captures_root"]) and "captures_root_moved" not in rep
+
+    # and the build COMMAND prints what the report names
+    monkeypatch.setattr(eb, "build", lambda *args, **kw: dict(rep))
+    res = CliRunner().invoke(lcli.main, ["epoch", "build"])
+    assert res.exit_code == 0 and f"captures root: {b / 'caps'}" in res.output, res.output
