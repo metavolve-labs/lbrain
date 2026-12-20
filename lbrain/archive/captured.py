@@ -314,6 +314,41 @@ def _staged_entry_of(home: Path, cfg, txid: str) -> Path | None:
     return next((m for m in staged_items(Path(home)) if str(_read_json(m).get("sha256") or "") == sha), None)
 
 
+def same_bytes_lines(home: Path, cfg, txid: str) -> list[str]:
+    """(K-0914, CSO SHOULD D) What `lbrain shred` says when ANOTHER live record holds the same bytes as ``txid`` (same
+    source hash, not shredded, not tombstoned, another txid): that text is still readable after this shred, so the
+    owner must not think it is gone. Read-only: on an epoch home the PUBLISHED index (immutable), on a legacy home
+    ``cfg.db_path`` (read-only, when it exists). Never raises: a failed lookup is one line saying so."""
+    home = Path(home)
+    try:
+        from ..epoch import current_epoch_id, resolve_db_path
+        if current_epoch_id(home) is not None:
+            db, immutable = resolve_db_path(home, cfg.db_path), True
+        else:
+            db, immutable = Path(cfg.db_path), False
+        if not Path(db).is_file():
+            return []
+        con = _connect_ro(Path(db), immutable)
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
+                return []
+            me = con.execute("SELECT source_hash FROM archives WHERE txid = ?", (txid,)).fetchone()
+            sha = str((me["source_hash"] if me is not None else "") or "")
+            others = [r["txid"] for r in con.execute(
+                "SELECT txid FROM archives WHERE source_hash = ? AND shredded = 0 AND txid != ? ORDER BY created",
+                (sha, txid))] if sha else []
+        finally:
+            con.close()
+        root = captures_root_for(home, cfg)
+        others = [t for t in others if not is_tombstoned(root, t)]
+    except Exception as e:
+        return [f"(could not check for another live record of the same bytes: {type(e).__name__})"]
+    if not others:
+        return []
+    return [f"another live record holds the same bytes as {txid}: txid {', '.join(others)}. That text is still "
+            "readable after this shred; shred that record too to remove it."]
+
+
 def shred_epoch_lines(home: Path, cfg, txid: str, gone: list[str]) -> list[str]:
     """What `lbrain shred` says on an EPOCH home, after unlinking the twin and before refusing the key shred (CSO
     04:02Z ruling): (a) the plaintext document is gone for good while the encrypted record, its key and its recall

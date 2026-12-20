@@ -418,22 +418,30 @@ def shred(txid, yes, soft):
         from .captured import shred_twin
         gone = shred_twin(Path(CONFIG_DIR), cfg, txid)
     except WriteGateError as e:   # W1/W2 refusal is rc=2, as in _open: nothing was removed and no tombstone written
-        click.secho(f"✗ {e}", fg="red")
+        gate = getattr(e, "gate", "") or "W1/W2"
+        click.secho(f"✗ refused by write gate {gate}: {e}", fg="red")
+        click.secho(f"  nothing was removed: the plaintext document and the record remain (no key shredded, no "
+                    f"captured-session document removed, no tombstone written for {txid}).", fg="red")
         sys.exit(2)
     except Exception as e:
         click.secho(f"✗ could not remove the captured-session document for {txid}: {type(e).__name__}: {e}", fg="red")
         sys.exit(1)
     from ..epoch import current_epoch_id
+    from .captured import same_bytes_lines
     if current_epoch_id(Path(CONFIG_DIR)) is not None:
         # CSO ruling 04:02Z: on an epoch home the plaintext goes first, then the command SAYS what remains and how
         # to finish, then the key shred refuses (non-zero exit, as before).
         from .captured import shred_epoch_lines
         for ln in shred_epoch_lines(Path(CONFIG_DIR), cfg, txid, gone):
             click.secho(f"  {ln}", fg="yellow")
+        for ln in same_bytes_lines(Path(CONFIG_DIR), cfg, txid):
+            click.secho(f"  {ln}", fg="yellow")
     else:
         for g in gone:
             click.secho(f"  removed captured-session document {g} (tombstoned; its index rows drop at the next "
                         "`lbrain epoch build`)", fg="yellow")
+        for ln in same_bytes_lines(Path(CONFIG_DIR), cfg, txid):
+            click.secho(f"  {ln}", fg="yellow")
     store = _open(cfg, write=True)
     had_key = Archiver(cfg, store).shred(txid, purge_snapshot=not soft)
     store.close()

@@ -12,6 +12,10 @@
   shredded is never re-staged. Without a tombstone nothing changes: a receipt whose key is missing is still captured
   again. `lbrain shred` checks the home's write gates before it removes a document or writes the tombstone, and on an
   epoch home it says when the next build will finish the shred.
+- When a write gate refuses `lbrain shred`, the message names the gate (W1 home coherence or W2 seat identity) and says
+  that nothing was removed: the plaintext document and the record remain.
+- `lbrain shred` says when another live record holds the same bytes as the record being shredded, and names its txid:
+  that text is still readable until that record is shredded too.
 - **A build killed while it archives staged captures keeps the captures it finished.** What a sweep archived lived only
   in the build's candidate, so a killed build lost all of it and the next build archived every staged capture again;
   on one home six hourly builds in a row were killed at the same point. Each capture is now kept as soon as it is

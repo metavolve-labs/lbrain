@@ -18,6 +18,12 @@ intent from the tombstone `lbrain shred` writes (<captures root>/.shredded/<txid
   T8  with no archive passphrase the shred still sticks (it needs no decrypt); the rest stays staged
   T9  end to end through `build()` and the real `lbrain shred` CLI on an epoch home; the root a shred creates does not
       turn the captured-documents feature on and the build reports nothing about it
+  T10 a shred refused by a write gate says nothing was removed and names the gate (W1, W2), and removes nothing
+  T11 shred names another live, untombstoned record of the same bytes (epoch home through the CLI; legacy and epoch
+      home through the function), and a failed lookup never fails the shred
+  T12 a row whose txid is not a transaction id ("../x") is skipped by the sweep's shred: no tombstone or key path read
+  T13 shred and the build name the same captures root for the same config (default, custom absolute, "~", relative),
+      and a shred sticks on a home with a custom root
 """
 import hashlib
 import json
@@ -116,14 +122,14 @@ def pw(monkeypatch):
     return acli
 
 
-def _sweep(home, staging, monkeypatch, calls):
+def _sweep(home, staging, monkeypatch, calls, captures_root=None):
     def run(args, staging_home, lbrain_bin, lock=None, **kw):
         calls.append(Path(args[args.index("--from-file") + 1]).name)
         return _capture(staging_home, args)
     monkeypatch.setattr(eb, "_run_cli", run)
     report: dict = {}
     plan = eb._sweep_spool(home, staging, "lbrain", None, report, dim=DIM, embed_ident=IDENT,
-                           captures_root=home / "captures")
+                           captures_root=captures_root if captures_root is not None else home / "captures")
     return plan, report
 
 
@@ -160,6 +166,7 @@ def _files(d: Path) -> list[str]:
 
 def test_t1_shred_twin_writes_the_tombstone_always_and_never_past_a_refusing_gate(tmp_path, monkeypatch):
     monkeypatch.delenv("LBRAIN_SEAT", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))          # a refusal is logged to ~/.lbrain-refusals.log: keep it here
     home = tmp_path / "home"; home.mkdir()
     txid = "T" * 43
     assert not (home / "captures").exists()
@@ -412,3 +419,115 @@ def test_t9_end_to_end_build_kill_shred_cli_build(tmp_path, monkeypatch):
 
 
 _real_finish = eb._finish_sweep
+
+
+# ------------------------------------------------------------------------------------------------------------ T10
+
+@pytest.mark.parametrize("gate", ["W1", "W2"])
+def test_t10_a_gate_refused_shred_says_nothing_was_removed_and_names_the_gate(tmp_path, monkeypatch, gate):
+    home = tmp_path / "lbrain-home"; home.mkdir(exist_ok=True)
+    doc = home / "captures" / "captured-session-s.md"; doc.parent.mkdir()
+    txid = "R" * 43
+    doc.write_text(f'---\ntxid: "{txid}"\n---\nthe text\n')
+    import site
+    # HOME here keeps the refusal log (~/.lbrain-refusals.log) in the test folder; the user site stays importable
+    env = {**os.environ, "LBRAIN_HOME": str(home), "HOME": str(tmp_path),
+           "PYTHONPATH": os.pathsep.join([str(REPO), site.getusersitepackages()])}
+    env.pop("LBRAIN_SEAT", None)
+    if gate == "W1":
+        (home / "config.toml").write_text(f'db_path = "{tmp_path / "foreign" / "brain.db"}"\n')
+        want = "refused by write gate W1 (home coherence)"
+    else:
+        (home / "config.toml").write_text(f'db_path = "{home / "brain.db"}"\n')
+        env["LBRAIN_SEAT"] = ""
+        want = "refused by write gate W2 (seat identity)"
+    out = subprocess.run([sys.executable, "-m", "lbrain.cli", "shred", "--txid", txid, "--yes"], env=env,
+                         capture_output=True, text=True)
+    text = out.stdout + out.stderr
+    assert out.returncode == 2, text
+    assert (tmp_path / ".lbrain-refusals.log").is_file()
+    assert want in text and "nothing was removed: the plaintext document and the record remain" in text, text
+    assert doc.is_file() and not (home / "captures" / TOMBSTONE_DIR).exists()
+
+
+# ------------------------------------------------------------------------------------------------------------ T11
+
+def _two_records_of_the_same_bytes(db: Path, *txids: str, sha: str = "s" * 64) -> None:
+    con = eb._connect_vec(db)
+    st = ArchiveStore(con, DIM); st.ensure_schema()
+    for i, t in enumerate(txids):
+        st.insert_archive(txid=t, namespace="private", title=f"t{i}", snapshot="x", tags={}, n_bytes=1,
+                          created=float(i), transport="local", source_hash=sha)
+    con.commit(); con.close()
+
+
+def test_t11_shred_names_another_live_record_of_the_same_bytes(tmp_path, monkeypatch):
+    from lbrain.archive.captured import same_bytes_lines
+    monkeypatch.delenv("LBRAIN_SEAT", raising=False)
+    a, b, c = "A" * 43, "B" * 43, "C" * 43
+    # legacy home: the function reads cfg.db_path read-only
+    leg = tmp_path / "legacy"; leg.mkdir()
+    _two_records_of_the_same_bytes(leg / "brain.db", a, b, c)
+    shred_twin(leg, _cfg(leg), c)                                            # c is shredded by its owner: not named
+    (line,) = same_bytes_lines(leg, _cfg(leg), a)
+    assert f"txid {b}." in line and c not in line.split("txid ", 1)[1] and "still readable" in line
+    assert same_bytes_lines(leg, _cfg(leg), "N" * 43) == []                  # a txid with no row: nothing to say
+    # a lookup that fails is one line, never an exception
+    (tmp_path / "broken").mkdir(); (tmp_path / "broken" / "brain.db").write_bytes(b"not a database")
+    (bad,) = same_bytes_lines(tmp_path / "broken", _cfg(tmp_path / "broken"), a)
+    assert bad.startswith("(could not check for another live record of the same bytes")
+
+    # epoch home, through the real CLI: the published index is read (immutable); the key shred is refused as before
+    home = tmp_path / "lbrain-home"; home.mkdir(exist_ok=True)
+    (home / "config.toml").write_text(f'db_path = "{home / "brain.db"}"\n')
+    d = home / "epochs" / "E1"; d.mkdir(parents=True)
+    _two_records_of_the_same_bytes(d / "brain.db", a, b)
+    (home / "epochs" / "CURRENT").write_text("E1")
+    assert same_bytes_lines(home, _cfg(home), a) != []
+    env = {**os.environ, "LBRAIN_HOME": str(home)}
+    out = subprocess.run([_bin(tmp_path), "shred", "--txid", a, "--yes"], env=env, capture_output=True, text=True)
+    text = out.stdout + out.stderr
+    assert f"another live record holds the same bytes as {a}: txid {b}." in " ".join(text.split()), text
+
+
+# ------------------------------------------------------------------------------------------------------------ T12
+
+def test_t12_a_row_txid_that_is_not_a_transaction_id_is_skipped(tmp_path, monkeypatch, pw):
+    home = tmp_path / "home"; home.mkdir()
+    (meta,) = _stage(home, [b"a payload with an odd row"])
+    b = _candidate(tmp_path, "building-b")
+    _two_records_of_the_same_bytes(b / "brain.db", "../x", sha=json.loads(meta.read_text())["sha256"])
+    root = home / "captures"; (root / TOMBSTONE_DIR).mkdir(parents=True)
+    (root / "x").write_text("")                                             # where .shredded/../x would point
+    (home / "keys").mkdir(); (home / "x.key").write_text("not ours")         # where keys/../x.key would point
+    calls: list = []
+    plan, report = _sweep(home, b, monkeypatch, calls)
+    sw = report["sweep"]
+    assert "shredded" not in sw and "shred_failures" not in sw and "shred_failed" not in sw
+    assert (home / "x.key").read_text() == "not ours" and _row(b / "brain.db", "../x")["shredded"] == 0
+
+
+# ------------------------------------------------------------------------------------------------------------ T13
+
+@pytest.mark.parametrize("root", ["", "ABS", "~/custom-caps", "rel/caps"])
+def test_t13_shred_and_the_build_name_the_same_captures_root(tmp_path, monkeypatch, root):
+    from lbrain.archive.captured import captures_root_for
+    monkeypatch.setenv("HOME", str(tmp_path / "userhome")); monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    value = str(tmp_path / "elsewhere" / "caps") if root == "ABS" else root
+    cfg = SimpleNamespace(captured_snapshots_root=value, db_path=home / "brain.db")
+    assert captures_root_for(home, cfg) == eb._captures_root(home, cfg)
+    if root == "":
+        assert eb._captures_root(home, cfg) == home / "captures"
+
+
+def test_t13_a_shred_sticks_on_a_home_with_a_custom_captures_root(tmp_path, monkeypatch, pw):
+    home, meta, txid = _published_and_killed_before_the_receipt(tmp_path, monkeypatch)
+    cfg = SimpleNamespace(captured_snapshots_root=str(tmp_path / "custom" / "caps"), db_path=home / "brain.db")
+    shred_twin(home, cfg, txid)
+    assert (tmp_path / "custom" / "caps" / TOMBSTONE_DIR / txid).is_file() and not (home / "captures").exists()
+    b = _candidate(tmp_path, "building-b", copy_of=home / "epochs" / "E1" / "brain.db")
+    calls: list = []
+    plan, report = _sweep(home, b, monkeypatch, calls, captures_root=eb._captures_root(home, cfg))
+    assert calls == [] and [e["shredded"] for e in plan] == [True] and _live(b / "brain.db") == []
+    assert not (home / "keys" / f"{txid}.key").exists()

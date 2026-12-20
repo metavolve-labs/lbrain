@@ -1023,7 +1023,9 @@ def _shred_staged(home: Path, staging: Path, items: list[Path], info: dict, dim:
         for txid, sha, shredded in con.execute(
                 "SELECT txid, source_hash, shredded FROM archives WHERE source_hash IS NOT NULL AND source_hash != '' "
                 "ORDER BY created DESC, archive_id DESC"):
-            by_hash.setdefault(str(sha), []).append((str(txid or ""), int(shredded or 0)))
+            if not _TXID_RE.match(str(txid or "")):
+                continue                    # an id that is not a transaction id never names a tombstone or key path
+            by_hash.setdefault(str(sha), []).append((str(txid), int(shredded or 0)))
     finally:
         con.close()
     from .archive.crypto import Keystore
