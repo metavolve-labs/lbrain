@@ -6,6 +6,8 @@ drives build() end to end with sweeping enabled; the suite tests the parts; the 
   E2  remove the receipt only -> build again -> the already-captured branch prints the FULL txid, the receipt is
       restored, nothing else changes (P-A)
   E3  a torn .meta.json beside a good one -> the build still publishes, names the torn file, sweeps the good one (P-B)
+  E4  (2026-12-20, K-0725) a build KILLED inside its second capture has kept the first; the next build archives only
+      the second, publishes both, and the kept record retrieves byte-identical and is found by recall
 The engine binary is a wrapper that runs this checkout's `lbrain.cli`, so the test cannot pass on the installed engine
 by accident. Local embedding provider; nothing leaves the machine.
 """
@@ -143,8 +145,8 @@ def test_v5_build_passes_the_configured_embedding_width_to_the_sweep(tmp_path, m
     home = _home(tmp_path); _stage(home, "sess-v5", _jsonl())
     seen = {}
     real = eb._sweep_spool
-    def spy(home_, staging, lbrain_bin, lock, report, dim=0):
-        seen["dim"] = dim; return real(home_, staging, lbrain_bin, lock, report, dim=dim)
+    def spy(home_, staging, lbrain_bin, lock, report, dim=0, **kw):
+        seen["dim"] = dim; return real(home_, staging, lbrain_bin, lock, report, dim=dim, **kw)
     monkeypatch.setattr(eb, "_sweep_spool", spy)
     rep = _build(home, tmp_path, delta=False)
     assert rep["published"] and rep["sweep"]["swept"] == 1
@@ -205,3 +207,54 @@ def test_e8_build_chunk_indexes_the_archive_it_sweeps(tmp_path, capsys):
     n_vecs = con.execute("SELECT count(*) FROM vec_archive_chunks").fetchone()[0]
     con.close()
     assert n_rows == n_vecs and n_rows > 1, (n_rows, n_vecs)
+
+
+def test_e4_a_build_killed_in_its_sweep_keeps_the_capture_it_finished(tmp_path, monkeypatch):
+    """The real build and the real capture command of this checkout, killed between two captures."""
+    from lbrain.spool import carry_files, carry_path
+
+    class Killed(BaseException):
+        pass
+
+    home = _home(tmp_path)
+    m_small, p_small = _stage(home, "sess-small", _jsonl("small"))
+    m_large, p_large = _stage(home, "sess-large", _jsonl("large " * 40))
+    real = eb._run_cli
+    captures: list = []
+    def run(args, staging_home, lbrain_bin, lock=None, **kw):
+        if args[:1] == ["capture"]:
+            captures.append(args[args.index("--session-id") + 1])
+            if len(captures) == 2:
+                raise Killed()
+        return real(args, staging_home, lbrain_bin, lock=lock, **kw)
+    monkeypatch.setattr(eb, "_run_cli", run)
+    with pytest.raises(Killed):
+        _build(home, tmp_path, delta=False)
+    assert captures == ["sess-small", "sess-large"]                       # smallest first; killed inside the second
+    assert not (home / "epochs" / "CURRENT").exists() and staged_count(home) == 2 and swept_items(home) == []
+    assert [c.name for c in carry_files(home)] == [carry_path(m_small).name]
+    kept = json.loads(carry_path(m_small).read_text())["txid"]
+    assert (home / "keys" / f"{kept}.key").is_file() and (home / "archive" / f"{kept}.bin").is_file()
+
+    captures.clear()
+    monkeypatch.setattr(eb, "_run_cli", lambda args, *a, **k: (captures.append(args[args.index("--session-id") + 1])
+                                                                 if args[:1] == ["capture"] else None) or real(args, *a, **k))
+    rep = _build(home, tmp_path, delta=False)
+    sw = rep["sweep"]
+    assert rep["published"] and captures == ["sess-large"], sw           # only the capture the kill interrupted
+    assert (sw["swept"], sw["carried"], sw["kept"], sw["receipts"], sw["reclaimed"]) == (2, 1, 1, 2, 2), sw
+    assert carry_files(home) == [] and staged_count(home) == 0
+    assert json.loads(sweep_receipt_path(m_small).read_text())["txid"] == kept
+    env = {**os.environ, "LBRAIN_HOME": str(home)}
+    out = subprocess.run([_bin(tmp_path), "retrieve", "--txid", kept, "--out", str(tmp_path / "kept.bin")], env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert (tmp_path / "kept.bin").read_bytes() == p_small                # the kept record round-trips
+    db = home / "epochs" / (home / "epochs" / "CURRENT").read_text().strip() / "brain.db"
+    con = eb._connect_vec(db)
+    row = con.execute("SELECT archive_id, embedded, snapshot FROM archives WHERE txid = ? AND shredded = 0", (kept,)).fetchone()
+    n_live = con.execute("SELECT COUNT(*) FROM archives WHERE shredded = 0").fetchone()[0]
+    n_chunks = con.execute("SELECT COUNT(*) FROM archive_chunks WHERE archive_id = ?", (row["archive_id"],)).fetchone()[0]
+    con.close()
+    assert n_live == 2 and row["embedded"] == 1 and "Receipt passed small" in row["snapshot"] and n_chunks >= 1
+    out = subprocess.run([_bin(tmp_path), "recall", "Receipt passed small"], env=env, capture_output=True, text=True)
+    assert out.returncode == 0 and kept[:16] in out.stdout, out.stdout + out.stderr

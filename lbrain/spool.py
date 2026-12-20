@@ -22,6 +22,8 @@ Contract, in order of what must never break:
   payload lives in ``epoch_build._reclaim_verified`` and fires only after the archived
   record decrypts from the home's own ciphertext + key to the meta's sha256 (2026-09-16,
   CSO P-D: the spool must drain, not double); meta + receipt remain as the record.
+  A carry sidecar (``carry_path``, 2026-12-20) is written here and removed only in ``epoch_build``: when its
+  entry is receipted, or when a build finds it does not match the entry it sits beside.
 - **Content-addressed idempotency**: the same payload spools to the same name;
   a re-fire is a skip, a concurrent race is an overwrite-with-identical.
 - **Crash ordering**: payload writes tmp→fsync→rename, then the ``.meta.json``
@@ -185,6 +187,31 @@ def write_sweep_receipt(meta: Path, receipt: dict) -> Path:
     p = sweep_receipt_path(meta)
     _write_then_rename(p, json.dumps(receipt, indent=2).encode("utf-8"))
     return p
+
+
+CARRY_SUFFIX = ".carry.json"
+
+
+def carry_path(meta: Path) -> Path:
+    """(2026-12-20, K-0725) The carry sidecar of a staged entry: the index record an epoch build made for it (row,
+    snapshot, vectors) and the id of its ciphertext, written as soon as that one capture is archived into a candidate.
+    A build killed later in its sweep leaves it behind, and the next build puts the record into its own candidate
+    from it instead of archiving the payload again. It is NOT a receipt: the entry stays staged until a build
+    publishes. ``epoch_build`` writes it, checks it, and removes it when the entry gets its receipt."""
+    return meta.with_name(meta.name[: -len(META_SUFFIX)] + CARRY_SUFFIX)
+
+
+def write_carry(meta: Path, carry: dict) -> Path:
+    """tmp→fsync→rename like every spool write: a carry is whole or absent."""
+    p = carry_path(meta)
+    _write_then_rename(p, json.dumps(carry).encode("utf-8"))
+    return p
+
+
+def carry_files(home: Path) -> list[Path]:
+    """Every carry sidecar in the spool, whatever the state of its entry."""
+    d = staging_dir(home)
+    return sorted(d.glob(f"*{CARRY_SUFFIX}")) if d.is_dir() else []
 
 
 def staged_items(home: Path, *, include_swept: bool = False) -> list[Path]:

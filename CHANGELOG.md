@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **A build killed while it archives staged captures keeps the captures it finished.** What a sweep archived lived only
+  in the build's candidate, so a killed build lost all of it and the next build archived every staged capture again;
+  on one home six hourly builds in a row were killed at the same point. Each capture is now kept as soon as it is
+  archived: its index record in a `.carry.json` file beside the spool entry, its ciphertext in `archive/`, and its
+  wrapped key in `keys/` last. The next build checks a kept capture against its entry, its ciphertext and its key, puts
+  the record into its own candidate and archives only what is left. The entry stays staged, and its receipt is still
+  written only after a build publishes; the carry file is removed just before the receipt. A kept capture that fails
+  a check is dropped, its key first, and archived again. The sweep takes the smallest payload first. One capture that
+  takes longer than the build's time limit is still never finished: nothing here bounds a single capture.
+- A builder that loses its lock during the capture sweep stops there. It was counted as one failed capture and the
+  sweep went on to the next.
 - `lbrain whoami` checks membership against the organisation's signed revocation list when the optional `lbrain-teams` package is present. A revoked record reads FAILS with the revocation date and reason. A list that is missing, unreadable or older than one already accepted reads FAILS. With no list ever accepted the result is unchanged. An `lbrain-teams` too old to check revocation reads "claimed, evidence not reachable": update `lbrain-teams` before this engine version.
 - Removed an unused bundled module.
 - CI and the release workflow run one more repository check on the tree and on the built wheel and sdist.
