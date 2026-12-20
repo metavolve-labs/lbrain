@@ -21,7 +21,8 @@ Contract, in order of what must never break:
   (a deferred shred is a lie). Sweep receipts are increment 2. The ONE reclaim of a
   payload lives in ``epoch_build._reclaim_verified`` and fires only after the archived
   record decrypts from the home's own ciphertext + key to the meta's sha256 (2026-09-16,
-  CSO P-D: the spool must drain, not double); meta + receipt remain as the record.
+  CSO P-D: the spool must drain, not double); meta + receipt remain as the record. The one other unlink is in
+  ``epoch_build._finish_sweep``, after publish, of the payload of a record its owner shredded (its tombstone; K-0914).
   A carry sidecar (``carry_path``, 2026-12-20) is written here and removed only in ``epoch_build``: when its
   entry is receipted, or when a build finds it does not match the entry it sits beside.
 - **Content-addressed idempotency**: the same payload spools to the same name;
@@ -242,7 +243,11 @@ def receipted_items(home: Path) -> list[Path]:
 
 def keyless_receipts(home: Path) -> list[tuple[Path, str]]:
     """Increment 2b: receipted entries whose txid has no wrapped key under <home>/keys/ -- false receipts (the record is
-    undecryptable). Returned as (meta, txid) so a build can re-stage them. Drained entries included (X1)."""
+    undecryptable). Returned as (meta, txid) so a build can re-stage them. Drained entries included (X1).
+
+    A receipt marked ``"shredded": true`` (K-0914, 2026-12-20) is skipped: its key is gone ON PURPOSE (the owner ran
+    `lbrain shred` and the build that met the staged payload removed it), so it is not a false receipt and its entry
+    must never be re-staged."""
     out = []
     keys = home / "keys"
     for meta in receipted_items(home):
@@ -250,9 +255,14 @@ def keyless_receipts(home: Path) -> list[tuple[Path, str]]:
         if not rp.is_file():
             continue
         try:
-            txid = str(json.loads(rp.read_text(encoding="utf-8")).get("txid") or "")
+            receipt = json.loads(rp.read_text(encoding="utf-8"))
+            if not isinstance(receipt, dict):
+                receipt = {}
         except Exception:
-            txid = ""
+            receipt = {}
+        if receipt.get("shredded") is True:
+            continue
+        txid = str(receipt.get("txid") or "")
         if not txid or not (keys / f"{txid}.key").is_file():
             out.append((meta, txid))
     return out

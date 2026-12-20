@@ -990,8 +990,96 @@ def _use_carry(home: Path, staging_db: Path, meta: Path, m: dict, dim: int, embe
         con.close()
 
 
+# ---- a shred sticks against a staged payload (2026-12-20, K-0914; CSO ruling 05:08Z, Option A) ---------------------
+# The tombstone `lbrain shred` writes (<captures root>/.shredded/<txid>) is the ONE mark of the owner's intent: the row
+# a shred leaves and the row the keyless-receipt heal makes are the same row, so the row cannot tell them apart. When a
+# staged entry's source hash matches a candidate row (live or shredded) whose txid is tombstoned, the build archives
+# nothing for it. BEFORE publish (here): the row is marked shredded in the candidate, its wrapped key leaves the home,
+# and any carry of the entry is dropped (its key by the carry rule). AFTER publish (_finish_sweep): the entry gets a
+# receipt marked "shredded": true and its payload is unlinked; nothing is deleted from the spool before publish but
+# the carry. The key goes BEFORE publish on purpose: the owner's act is recorded already, the key's removal does not
+# depend on any index, and a build that fails after the sweep leaves the next build to find the same tombstone and
+# finish (the published index then still serves the row, but its record can no longer be decrypted, which is what the
+# owner asked for). An entry whose payload is ALSO held by a live row that is not tombstoned (another record of the
+# same bytes, not the one shredded) keeps its normal sweep: the tombstoned rows are marked and lose their keys, the
+# other record is not touched. No tombstone, no change: the keyless heal above re-captures exactly as before.
+
+def _shred_staged(home: Path, staging: Path, items: list[Path], info: dict, dim: int,
+                  captures_root: Path | None) -> tuple[list[dict], set[str]]:
+    """The pre-publish half of K-0914 for every staged entry that meets a tombstone. Returns (the plan entries, marked
+    ``"shredded": True``, for `_finish_sweep`; the metas the rest of this sweep must not archive). An entry whose shred
+    fails is named, left staged and NOT swept by this build (fail closed: archiving it would bring the record back)."""
+    from .archive.captured import TOMBSTONE_DIR, is_tombstoned
+    from .spool import carry_path
+    out: list[dict] = []; held: set[str] = set()
+    sdb = staging / "brain.db"
+    if captures_root is None or not (Path(captures_root) / TOMBSTONE_DIR).is_dir() or not sdb.is_file():
+        return out, held
+    con = sqlite3.connect(f"file:{sdb}?mode=ro", uri=True)
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
+            return out, held
+        by_hash: dict[str, list[tuple[str, int]]] = {}
+        for txid, sha, shredded in con.execute(
+                "SELECT txid, source_hash, shredded FROM archives WHERE source_hash IS NOT NULL AND source_hash != '' "
+                "ORDER BY created DESC, archive_id DESC"):
+            if not _TXID_RE.match(str(txid or "")):
+                continue                    # an id that is not a transaction id never names a tombstone or key path
+            by_hash.setdefault(str(sha), []).append((str(txid), int(shredded or 0)))
+    finally:
+        con.close()
+    from .archive.crypto import Keystore
+    kdir = Path(home) / "keys"
+    for meta in items:
+        try:
+            m = json.loads(meta.read_text(encoding="utf-8"))
+            rows = by_hash.get(str(m.get("sha256") or "")) if m.get("sha256") else None
+            if not rows:
+                continue
+            tomb = [t for t, _ in rows if is_tombstoned(Path(captures_root), t)]
+            if not tomb:
+                continue                                   # no tombstone: the heal and the sweep stand as today
+            others = [t for t, sh in rows if not sh and t not in tomb]
+            keys_removed = []
+            for t in tomb:
+                _shred_in_candidate(sdb, t, dim)            # the candidate stops serving it (idempotent)
+                if kdir.is_dir() and Keystore(kdir).shred(t):
+                    keys_removed.append(t)
+            if others:
+                info.setdefault("shred_tombstoned_rows_also_live_elsewhere", []).append(
+                    f"{meta.name}: tombstoned {', '.join(tomb)} marked shredded; payload also held by "
+                    f"{', '.join(others)} (not shredded), so the entry is swept as usual")
+                continue
+            cp = carry_path(meta)
+            carry_note = ""
+            if cp.is_file():
+                try:
+                    ctxid = str(json.loads(cp.read_text(encoding="utf-8")).get("txid") or "")
+                except Exception:
+                    ctxid = ""
+                _drop_carry(home, cp, ctxid, any(ctxid == t for t, _ in rows))
+                carry_note = ", its carry dropped"
+            held.add(str(meta))
+            out.append({"meta": str(meta), "sha256": m.get("sha256"), "bytes": int(m.get("size") or 0),
+                        "txid": tomb[0], "shredded_txids": tomb, "already": False, "shredded": True,
+                        "captured_at": m.get("captured_at"), "carried": False})
+            info["shredded"] = info.get("shredded", 0) + 1
+            info.setdefault("shredded_entries", []).append(
+                f"{meta.name}: tombstoned {', '.join(tomb)}; nothing archived"
+                + (f", key removed for {', '.join(keys_removed)}" if keys_removed else ", no key on the home")
+                + carry_note)
+        except LockLost:
+            raise
+        except Exception as e:
+            info["shred_failed"] = info.get("shred_failed", 0) + 1
+            info.setdefault("shred_failures", []).append(
+                f"{meta.name}: {type(e).__name__}: {str(e)[:200]} (left staged, not swept by this build)")
+            held.add(str(meta))
+    return out, held
+
+
 def _sweep_spool(home: Path, staging: Path, lbrain_bin: str, lock, report: dict, dim: int = 0,
-                 embed_ident: str = "") -> list[dict]:
+                 embed_ident: str = "", captures_root: Path | None = None) -> list[dict]:
     """Archive every staged capture into the staging candidate. Returns the plan (one dict per entry, with the txid the
     capture reported) for `_finish_sweep` after publish. Skips loudly, never silently: no passphrase = nothing swept.
     Smallest payload first, and each capture is kept as it is archived (see the block above), so a build killed in
@@ -1053,8 +1141,12 @@ def _sweep_spool(home: Path, staging: Path, lbrain_bin: str, lock, report: dict,
             raise
         except Exception as e:
             info.setdefault("stray_carries_left", []).append(f"{c.name}: {type(e).__name__}: {str(e)[:120]}")
+    # K-0914: a staged payload of a record its owner shredded is never archived again (see _shred_staged)
+    shred_plan, held = _shred_staged(home, staging, items, info, dim, captures_root)
+    if held:
+        items = [p for p in items if str(p) not in held]
     if not items:
-        return []
+        return shred_plan
     passphrase = ""
     try:
         from .archive.cli import archive_passphrase
@@ -1065,8 +1157,8 @@ def _sweep_spool(home: Path, staging: Path, lbrain_bin: str, lock, report: dict,
         info["skipped"] = f"archive extra unavailable: {e}"
     if not have_pass:
         info.setdefault("skipped", "no archive passphrase (LBRAIN_ARCHIVE_PASSPHRASE): captures stay staged")
-        return []
-    plan = []
+        return shred_plan
+    plan = shred_plan
     for meta in items:
         try:
             m = json.loads(meta.read_text(encoding="utf-8"))
@@ -1160,8 +1252,25 @@ def _finish_sweep(home: Path, staging: Path, eid: str, plan: list[dict], report:
                 if f.is_file() and not (dst / f.name).exists():
                     shutil.copy2(f, dst / f.name); copied[sub] += 1
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    receipts = 0; keyless = []; carries_removed = 0
+    receipts = 0; keyless = []; carries_removed = 0; shredded = []
     for e in plan:
+        if e.get("shredded"):
+            # K-0914: the owner shredded this record; the published index now holds it shredded. The receipt says so
+            # (and keyless_receipts skips it, so no heal re-stages it), then the plaintext payload goes.
+            try:
+                carry_path(Path(e["meta"])).unlink(); carries_removed += 1
+            except FileNotFoundError:
+                pass
+            write_sweep_receipt(Path(e["meta"]), {"schema": 1, "epoch_id": eid, "txid": e["txid"], "shredded": True,
+                                                  "shredded_txids": list(e.get("shredded_txids") or [e["txid"]]),
+                                                  "bytes": e["bytes"], "sha256": e["sha256"], "swept_at": at})
+            payload = Path(e["meta"]).with_name(Path(e["meta"]).name[: -len(".meta.json")] + ".transcript")
+            try:
+                payload.unlink()
+                shredded.append(Path(e["meta"]).name)
+            except FileNotFoundError:
+                shredded.append(Path(e["meta"]).name + " (payload already gone)")
+            continue
         # a receipt is written ONLY when the record's key is on the home: fail closed, the entry stays staged otherwise
         if not e["txid"] or not (home / "keys" / f"{e['txid']}.key").is_file():
             keyless.append(e["txid"] or Path(e["meta"]).name); continue
@@ -1182,12 +1291,15 @@ def _finish_sweep(home: Path, staging: Path, eid: str, plan: list[dict], report:
     report["sweep"]["key_files_copied"] = copied["keys"] + int(kept_files.get("keys", 0))
     report["sweep"]["receipts"] = receipts
     report["sweep"]["carries_removed"] = carries_removed
+    if shredded:
+        report["sweep"]["shredded_receipts"] = shredded
     if keyless:
         report["sweep"]["no_receipt_key_missing"] = keyless
     # P-D (CSO 2026-09-16): the spool must DRAIN, not double. A receipted payload is reclaimed only after this build
     # decrypts the archived record from the HOME's own ciphertext + key and the plaintext hashes to the meta's sha256.
     # meta + receipt stay (the record of what was captured and where it went); a failed round trip keeps the payload.
-    report["sweep"]["reclaimed"] = _reclaim_verified(home, [e for e in plan if e["txid"] and e["txid"] not in keyless], report)
+    report["sweep"]["reclaimed"] = _reclaim_verified(
+        home, [e for e in plan if e["txid"] and e["txid"] not in keyless and not e.get("shredded")], report)
 
 
 def build(
@@ -1337,7 +1449,8 @@ def build(
                 report["archive_index_carried"] = _carry_archive_index(prior_db, staging_db)
             swept_plan = _sweep_spool(home, staging, lbrain_bin, lock, report, dim=int(getattr(cfg, "embedding_dim", 0) or 0),
                                       embed_ident="%s:%s:%s" % (getattr(cfg, "embedding_provider", ""), getattr(cfg, "embedding_model", ""),
-                                                                getattr(cfg, "embedding_dim", ""))) if sweep else []
+                                                                getattr(cfg, "embedding_dim", "")),
+                                      captures_root=captures_root) if sweep else []
             lock.heartbeat()
             if captures_on and captures_root is not None:
                 # after the sweep: the candidate's served captures, exactly (new ones written, shredded/superseded/excluded

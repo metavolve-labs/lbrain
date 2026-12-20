@@ -41,7 +41,16 @@ from pathlib import Path
 
 
 class WriteGateError(Exception):
-    """A write was refused by W1 (home coherence) or W2 (seat identity)."""
+    """A write was refused by W1 (home coherence) or W2 (seat identity). ``gate`` names which (2026-12-20, K-0914:
+    `lbrain shred` names the gate in its refusal); "" when raised without one."""
+
+    def __init__(self, message: str = "", gate: str = ""):
+        super().__init__(message)
+        self.gate = gate
+
+
+W1 = "W1 (home coherence)"
+W2 = "W2 (seat identity)"
 
 
 def _log_refusal(message: str) -> None:
@@ -54,9 +63,9 @@ def _log_refusal(message: str) -> None:
         pass
 
 
-def _refuse(message: str) -> None:
+def _refuse(message: str, gate: str = "") -> None:
     _log_refusal(message)
-    raise WriteGateError(message)
+    raise WriteGateError(message, gate)
 
 
 def check_write_target(cfg, named_home: Path) -> None:
@@ -75,7 +84,7 @@ def check_write_target(cfg, named_home: Path) -> None:
             f"named home {home_real} but config resolves db to {effective_db} — "
             "the home you name is not the home you would write. Fix db_path in "
             f"{home_real / 'config.toml'} (a copied config carrying the original's "
-            "absolute db_path is the known shape of this defect)."
+            "absolute db_path is the known shape of this defect).", gate=W1,
         )
 
     # --- W2: seat identity --------------------------------------------------
@@ -87,21 +96,21 @@ def check_write_target(cfg, named_home: Path) -> None:
     if not claim:
         _refuse(
             "LBRAIN_SEAT is set but EMPTY — a broken launcher expansion, not the "
-            "absence of a claim. Unset it for claimless writes, or export the seat."
+            "absence of a claim. Unset it for claimless writes, or export the seat.", gate=W2,
         )
 
     id_path = Path(named_home) / "identity.json"
     if not id_path.is_file():
         _refuse(
             f"expected seat '{claim}' but home {home_real} carries no identity.json "
-            "to check — provision the identity or drop the claim."
+            "to check — provision the identity or drop the claim.", gate=W2,
         )
     try:
         home_seat = json.loads(id_path.read_text(encoding="utf-8")).get("name", "")
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         # A parse failure and a foreign seat are DIFFERENT diagnoses — name the
         # parse failure (CSO V4 note: the misleading-message class).
-        _refuse(f"identity.json at {id_path} is unreadable/unparseable ({exc}) — cannot verify seat claim '{claim}'.")
+        _refuse(f"identity.json at {id_path} is unreadable/unparseable ({exc}) — cannot verify seat claim '{claim}'.", gate=W2)
 
     # Component-wise, not substring: 'cso' must match a path segment of
     # 'metavolvelabs/csuite/cso/touchstone', never merely appear inside one.
@@ -113,5 +122,5 @@ def check_write_target(cfg, named_home: Path) -> None:
     if not contiguous:
         _refuse(
             f"seat claim '{claim}' does not match home identity '{home_seat}' "
-            f"(component-wise) — this home belongs to another seat."
+            f"(component-wise) — this home belongs to another seat.", gate=W2,
         )
