@@ -757,10 +757,246 @@ def _captured_docs(home: Path, cfg, db: Path, report: dict, *, phase: str, remov
     return rep
 
 
-def _sweep_spool(home: Path, staging: Path, lbrain_bin: str, lock, report: dict, dim: int = 0) -> list[dict]:
+# ---- a killed sweep keeps what it archived (2026-12-20, K-0725; the fault K-0720 showed) ---------------------------
+# A capture archived into a candidate lived only there: its index row in the candidate's database, its ciphertext and
+# wrapped key in the candidate's folders. A build killed later in the sweep lost all of it, and the next build archived
+# every staged capture again from nothing (on one home six hourly builds in a row were killed at the same point).
+# Now each capture is KEPT as soon as it is archived: a carry sidecar beside its spool entry (the index record), then
+# its ciphertext into <home>/archive, then its wrapped key into <home>/keys, in that order. The key is the last write,
+# so a wrapped key on the home that no published index names always has a carry that names it. The next build checks
+# the carry against the entry and the files, and puts the record into its own candidate without archiving again.
+# The entry stays STAGED throughout: receipts are still written only after publish, and the carry is removed just
+# before its entry's receipt. A carry that fails any check is dropped (its key first, unless the candidate or the
+# published index holds that id) and the capture is archived again as before. A carry with no staged entry is dropped
+# the same way at the start of the sweep.
+_TXID_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+_CARRY_SCHEMA = 1
+
+
+def _beat(lock, last: list, every: float = 10.0) -> None:
+    """Heartbeat the builder lock at most every ``every`` seconds. LockLost propagates: never work without the lock."""
+    if lock is None:
+        return
+    now = time.monotonic()
+    if last[0] is None or now - last[0] >= every:
+        lock.heartbeat()
+        last[0] = now
+
+
+def _file_txid(path: Path, lock=None) -> str:
+    """The local transport's id of a ciphertext file: base64url of the sha256 of its bytes, read in pieces."""
+    import base64
+    h = hashlib.sha256(); last = [time.monotonic()]
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block); _beat(lock, last)
+    return base64.urlsafe_b64encode(h.digest()).rstrip(b"=").decode()
+
+
+def _copy_whole(src: Path, dst: Path, lock=None) -> None:
+    """tmp, fsync, rename: the file at ``dst`` is whole or absent, never a prefix."""
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+    last = [time.monotonic()]
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with open(src, "rb") as fi, os.fdopen(fd, "wb") as fo:
+            for block in iter(lambda: fi.read(1 << 20), b""):
+                fo.write(block); _beat(lock, last)
+            fo.flush(); os.fsync(fo.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _published_names(home: Path, txid: str) -> bool:
+    """Does the PUBLISHED epoch's index hold a row with this id (served or shredded)? True also when that cannot be
+    read: a key is removed only when both the candidate and the published index are known not to name it (the
+    candidate is a copy of the published index today, but a key's life must not rest on that copy; CSO 2026-12-20)."""
+    try:
+        eid = current_epoch_id(Path(home))
+        if eid is None:
+            return False                      # nothing is published on this home
+        db = Path(home) / "epochs" / eid / "brain.db"
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
+                return False
+            return con.execute("SELECT 1 FROM archives WHERE txid = ?", (txid,)).fetchone() is not None
+        finally:
+            con.close()
+    except Exception:
+        return True
+
+
+def _drop_carry(home: Path, cpath: Path, txid: str, indexed: bool) -> None:
+    """Discard a carry. Its wrapped key leaves the home FIRST, unless an index row holds that id (then the key belongs
+    to that record and is not ours to remove): a key that nothing names would be a record no listing shows and no
+    `lbrain shred` can reach. The ciphertext stays (additive; without its key it cannot be read)."""
+    if txid and _TXID_RE.match(txid) and not indexed and not _published_names(home, txid):
+        from .archive.crypto import Keystore
+        kd = Path(home) / "keys"
+        if kd.is_dir():
+            Keystore(kd).shred(txid)
+    try:
+        cpath.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _keep_swept(home: Path, staging: Path, meta: Path, m: dict, txid: str, embed_ident: str, lock=None,
+                counts: dict | None = None) -> str:
+    """Keep one freshly archived capture outside the candidate (carry, ciphertext, key; the key last). Returns "" when
+    kept, else the reason it was not: a capture that is not kept is still swept by this build, only not carried to the
+    next one. ``counts`` ({"archive", "keys"}) is raised by one per file put on the home. LockLost propagates."""
+    counts = counts if counts is not None else {"archive": 0, "keys": 0}
+    import base64
+    from .spool import carry_path, write_carry
+    try:
+        if not _TXID_RE.match(txid or ""):
+            return "the id is not a transaction id"
+        sbin = staging / "archive" / f"{txid}.bin"; skey = staging / "keys" / f"{txid}.key"
+        sdb = staging / "brain.db"
+        if not (sbin.is_file() and skey.is_file() and sdb.is_file()):
+            return "the candidate holds no ciphertext, key or database for it"
+        con = _connect_vec(sdb)
+        try:
+            row = con.execute("SELECT * FROM archives WHERE txid = ? AND shredded = 0", (txid,)).fetchone()
+            if row is None:
+                return "the candidate has no index row for it"
+            if not m.get("sha256") or row["source_hash"] != m.get("sha256"):
+                return "the candidate's row is not of this payload"
+            aid = row["archive_id"]
+            whole = con.execute("SELECT embedding FROM vec_archives WHERE rowid = ?", (aid,)).fetchone() if row["embedded"] else None
+            chunks = []
+            names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE name IN ('archive_chunks','vec_archive_chunks')")}
+            if names == {"archive_chunks", "vec_archive_chunks"}:
+                for c in con.execute("SELECT chunk_id, text FROM archive_chunks WHERE archive_id = ? ORDER BY ord", (aid,)).fetchall():
+                    v = con.execute("SELECT embedding FROM vec_archive_chunks WHERE rowid = ?", (c["chunk_id"],)).fetchone()
+                    if v is None:
+                        chunks = []; break     # chunks are carried whole or not at all (the build's reindex makes them)
+                    chunks.append([c["text"], base64.b64encode(bytes(v[0])).decode()])
+            old = carry_path(meta)
+            if old.is_file():   # a carry of an earlier archiving of this entry: its key goes before the new one lands
+                try:
+                    old_txid = str(json.loads(old.read_text(encoding="utf-8")).get("txid") or "")
+                except Exception:
+                    old_txid = ""
+                if old_txid != txid:
+                    known = bool(old_txid) and con.execute("SELECT 1 FROM archives WHERE txid = ?", (old_txid,)).fetchone() is not None
+                    _drop_carry(home, old, old_txid, known)
+            carry = {"schema": _CARRY_SCHEMA, "txid": txid, "sha256": m["sha256"], "namespace": row["namespace"],
+                     "title": row["title"], "snapshot": row["snapshot"], "tags": row["tags"], "n_bytes": row["n_bytes"],
+                     "created": row["created"], "transport": row["transport"], "snapshot_txid": row["snapshot_txid"],
+                     "embed": embed_ident,
+                     "whole": base64.b64encode(bytes(whole[0])).decode() if whole is not None else None,
+                     "chunks": chunks, "kept_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        finally:
+            con.close()
+        write_carry(meta, carry)                                            # 1. the carry names the id
+        adir = Path(home) / "archive"; kdir = Path(home) / "keys"
+        adir.mkdir(parents=True, exist_ok=True); kdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        hbin = adir / f"{txid}.bin"
+        if not (hbin.is_file() and _file_txid(hbin, lock) == txid):
+            _copy_whole(sbin, hbin, lock); counts["archive"] += 1           # 2. the ciphertext
+        stags = staging / "archive" / f"{txid}.tags.json"
+        if stags.is_file() and not (adir / stags.name).exists():
+            _copy_whole(stags, adir / stags.name, lock); counts["archive"] += 1
+        _copy_whole(skey, kdir / skey.name, lock); counts["keys"] += 1      # 3. the key, last
+        return ""
+    except LockLost:
+        raise
+    except Exception as e:
+        return f"{type(e).__name__}: {str(e)[:200]}"
+
+
+def _use_carry(home: Path, staging_db: Path, meta: Path, m: dict, dim: int, embed_ident: str, passphrase: str,
+               lock=None) -> tuple[str | None, bool, str]:
+    """Put a kept capture's record into the candidate from its carry. Returns (txid, already, why):
+    (txid, False, "") the record was inserted; (txid, True, "") the candidate already holds exactly that record;
+    (None, False, why) the carry was not used (dropped unless ``why`` says it was left), so the caller archives the
+    payload as before; (None, False, "") there is no carry. LockLost propagates."""
+    import base64
+    from .spool import carry_path
+    cp = carry_path(meta)
+    if not cp.is_file():
+        return None, False, ""
+    if not isinstance(dim, int) or dim <= 0 or not Path(staging_db).is_file():
+        return None, False, "left in place: no candidate database or no embedding width to check it against"
+    from .archive import crypto
+    from .archive.storage import ArchiveStore
+    try:
+        c = json.loads(cp.read_text(encoding="utf-8"))
+        if not isinstance(c, dict):
+            c = {}
+    except Exception:
+        c = {}
+    txid = str(c.get("txid") or "")
+    con = _connect_vec(Path(staging_db))
+    try:
+        st = ArchiveStore(con, dim)
+        same_id = st.get_archive(txid) if _TXID_RE.match(txid) else None
+
+        def drop(why: str) -> tuple[None, bool, str]:
+            _drop_carry(home, cp, txid, same_id is not None)
+            return None, False, why
+
+        if c.get("schema") != _CARRY_SCHEMA or not _TXID_RE.match(txid):
+            return drop("not a carry this engine reads")
+        if not m.get("sha256") or c.get("sha256") != m.get("sha256"):
+            return drop("it is not of this entry's payload")
+        if c.get("embed") != embed_ident:
+            return drop("it was made with another embedding model or width")
+        live = st.get_archive_by_source(m["sha256"])
+        if live is not None and live["txid"] == txid:
+            return txid, True, ""            # published already (a kill between publish and the receipt)
+        if live is not None:
+            return drop("the payload is already archived under another id")
+        if same_id is not None:
+            return drop("that record was shredded")     # never brought back by a carry
+        key_env = crypto.Keystore(Path(home) / "keys").get(txid) if (Path(home) / "keys").is_dir() else None
+        if key_env is None:
+            return drop("its key is not on the home")
+        try:
+            crypto._unwrap_dek(key_env, passphrase)
+        except Exception:
+            return drop("its key does not open with this passphrase")
+        hbin = Path(home) / "archive" / f"{txid}.bin"
+        if not hbin.is_file() or _file_txid(hbin, lock) != txid:
+            return drop("its ciphertext on the home is missing or is not the bytes the id names")
+        try:
+            whole = base64.b64decode(c["whole"]) if c.get("whole") else None
+            chunks = [(str(t), base64.b64decode(b)) for t, b in (c.get("chunks") or [])]
+            tags = c.get("tags")
+            tags = json.loads(tags) if isinstance(tags, str) else (tags or {})
+            with st.batch():
+                st.insert_archive(txid=txid, namespace=c["namespace"], title=c["title"], snapshot=c["snapshot"],
+                                  tags=tags, n_bytes=int(c["n_bytes"]), created=float(c["created"]),
+                                  transport=c["transport"], snapshot_txid=c.get("snapshot_txid") or "",
+                                  source_hash=m["sha256"])
+                if whole is not None and len(whole) == dim * 4:
+                    st.write_archive_embedding(txid, whole)
+                if chunks and all(len(b) == dim * 4 for _, b in chunks):
+                    st.write_archive_chunks(txid, [t for t, _ in chunks], [b for _, b in chunks])
+        except LockLost:
+            raise
+        except Exception as e:      # rolled back whole by batch(); the files it names are intact, so it is replaced
+            return None, False, f"left in place: its record could not be written ({type(e).__name__}: {str(e)[:160]})"
+        return txid, False, ""
+    finally:
+        con.close()
+
+
+def _sweep_spool(home: Path, staging: Path, lbrain_bin: str, lock, report: dict, dim: int = 0,
+                 embed_ident: str = "") -> list[dict]:
     """Archive every staged capture into the staging candidate. Returns the plan (one dict per entry, with the txid the
-    capture reported) for `_finish_sweep` after publish. Skips loudly, never silently: no passphrase = nothing swept."""
-    from .spool import staged_items, keyless_receipts, sweep_receipt_path
+    capture reported) for `_finish_sweep` after publish. Skips loudly, never silently: no passphrase = nothing swept.
+    Smallest payload first, and each capture is kept as it is archived (see the block above), so a build killed in
+    its sweep costs the next build only the captures it had not finished."""
+    from .spool import staged_items, keyless_receipts, sweep_receipt_path, carry_files, CARRY_SUFFIX, META_SUFFIX
     # increment 2b (2026-09-16, found by the CTO scoping 3b): a receipt whose txid has no local key is FALSE -- the record
     # cannot be decrypted (the first live sweep left every wrapped key in the staging home). Such entries are re-staged:
     # the false receipt is removed and the keyless index row is marked shredded in the CANDIDATE so the capture does not
@@ -778,14 +1014,52 @@ def _sweep_spool(home: Path, staging: Path, lbrain_bin: str, lock, report: dict,
         # an undecryptable record presented as archived. Fail closed: the build stops here, staging is retained.
         report["sweep_heal_errors"] = heal_errors
         raise EpochError("capture-spool heal FAILED for %d false receipt(s): %s" % (len(heal_errors), "; ".join(heal_errors)[:600]))
-    items = staged_items(home)
-    info: dict = {"staged": len(items), "swept": 0, "already": 0, "failed": 0, "bytes": 0, "healed_keyless": len(healed)}
+    def _size(meta: Path) -> int:
+        try:
+            return int(json.loads(meta.read_text(encoding="utf-8")).get("size") or 0)
+        except Exception:
+            return 0
+    # smallest first: a build killed inside one very large capture has by then kept every smaller one
+    items = sorted(staged_items(home), key=lambda p: (_size(p), p.name))
+    info: dict = {"staged": len(items), "swept": 0, "already": 0, "failed": 0, "bytes": 0, "healed_keyless": len(healed),
+                  "carried": 0, "kept": 0, "kept_files": {"archive": 0, "keys": 0}}
     report["sweep"] = info
+    staged_names = {p.name for p in items}
+    # A carry whose entry is gone (withdrawn, the spool cleaned) or already receipted is of no use to any build. Left
+    # there, its key would be a record that no listing shows and no `lbrain shred` reaches (CSO 2026-12-20). It is
+    # dropped here, its key first unless the candidate or the published index names that id; each is named.
+    for c in carry_files(home):
+        if c.name[: -len(CARRY_SUFFIX)] + META_SUFFIX in staged_names:
+            continue
+        try:
+            try:
+                stray_txid = str(json.loads(c.read_text(encoding="utf-8")).get("txid") or "")
+            except Exception:
+                stray_txid = ""
+            named = False
+            sdb = staging / "brain.db"
+            if stray_txid and sdb.is_file():
+                con = sqlite3.connect(f"file:{sdb}?mode=ro", uri=True)
+                try:
+                    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
+                        named = con.execute("SELECT 1 FROM archives WHERE txid = ?", (stray_txid,)).fetchone() is not None
+                finally:
+                    con.close()
+            had_key = bool(_TXID_RE.match(stray_txid)) and (Path(home) / "keys" / f"{stray_txid}.key").is_file()
+            _drop_carry(home, c, stray_txid, named)
+            gone = had_key and not (Path(home) / "keys" / f"{stray_txid}.key").is_file()
+            info.setdefault("stray_carries_removed", []).append(c.name + (" (its key removed)" if gone else ""))
+        except LockLost:
+            raise
+        except Exception as e:
+            info.setdefault("stray_carries_left", []).append(f"{c.name}: {type(e).__name__}: {str(e)[:120]}")
     if not items:
         return []
+    passphrase = ""
     try:
         from .archive.cli import archive_passphrase
-        have_pass = bool(archive_passphrase())
+        passphrase = archive_passphrase() or ""
+        have_pass = bool(passphrase)
     except Exception as e:  # cryptography extra absent, etc.
         have_pass = False
         info["skipped"] = f"archive extra unavailable: {e}"
@@ -796,26 +1070,47 @@ def _sweep_spool(home: Path, staging: Path, lbrain_bin: str, lock, report: dict,
     for meta in items:
         try:
             m = json.loads(meta.read_text(encoding="utf-8"))
-            payload = meta.with_name(meta.name[: -len(".meta.json")] + ".transcript")
-            args = ["capture", "--from-file", str(payload)]   # top-level `lbrain capture` (the `archive` command takes a SOURCE)
-            if m.get("session_id"): args += ["--session-id", str(m["session_id"])]
-            if m.get("title"): args += ["--title", str(m["title"])]
-            if m.get("namespace"): args += ["--namespace", str(m["namespace"])]
-            out = _run_cli(args, staging, lbrain_bin, lock=lock)
-            # txids are base64url (LocalTransport: sha256 of the ciphertext, urlsafe), not hex: match any token
-            # CSO P-A/X7: the txid comes ONLY from the capture CLI's machine line `LBRAIN-TXID <id>` (its own line, printed
-            # last), never from prose that a transcript title could imitate; the id must be a 43-char base64url token.
-            ids = re.findall(r"^LBRAIN-TXID ([A-Za-z0-9_-]{43})$", out, flags=re.M)
-            already = "already captured" in out
-            if not ids:
-                info["failed"] += 1
-                info.setdefault("failures", []).append(f"{meta.name}: capture printed no LBRAIN-TXID line ({'already captured' if already else 'fresh'} branch)")
-                continue
-            txid = ids[-1]
+            # a capture an earlier, killed build archived and kept: its record goes into this candidate from the carry
+            try:
+                txid, already, why = _use_carry(home, staging / "brain.db", meta, m, dim, embed_ident, passphrase, lock)
+            except LockLost:
+                raise
+            except Exception as e:      # a carry that cannot even be judged never costs the entry its sweep
+                txid, already, why = None, False, f"left in place: {type(e).__name__}: {str(e)[:160]}"
+            carried = txid is not None
+            if why:
+                info.setdefault("carries_not_used", []).append(f"{meta.name}: {why}")
+            if not carried:
+                payload = meta.with_name(meta.name[: -len(".meta.json")] + ".transcript")
+                args = ["capture", "--from-file", str(payload)]   # top-level `lbrain capture` (the `archive` command takes a SOURCE)
+                if m.get("session_id"): args += ["--session-id", str(m["session_id"])]
+                if m.get("title"): args += ["--title", str(m["title"])]
+                if m.get("namespace"): args += ["--namespace", str(m["namespace"])]
+                out = _run_cli(args, staging, lbrain_bin, lock=lock)
+                # txids are base64url (LocalTransport: sha256 of the ciphertext, urlsafe), not hex: match any token
+                # CSO P-A/X7: the txid comes ONLY from the capture CLI's machine line `LBRAIN-TXID <id>` (its own line, printed
+                # last), never from prose that a transcript title could imitate; the id must be a 43-char base64url token.
+                ids = re.findall(r"^LBRAIN-TXID ([A-Za-z0-9_-]{43})$", out, flags=re.M)
+                already = "already captured" in out
+                if not ids:
+                    info["failed"] += 1
+                    info.setdefault("failures", []).append(f"{meta.name}: capture printed no LBRAIN-TXID line ({'already captured' if already else 'fresh'} branch)")
+                    continue
+                txid = ids[-1]
+                if not already:
+                    not_kept = _keep_swept(home, staging, meta, m, txid, embed_ident, lock, info["kept_files"])
+                    if not_kept:
+                        info.setdefault("not_kept", []).append(f"{meta.name}: {not_kept}")
+                    else:
+                        info["kept"] += 1
             plan.append({"meta": str(meta), "sha256": m.get("sha256"), "bytes": int(m.get("size") or 0),
-                         "txid": txid, "already": already, "captured_at": m.get("captured_at")})
+                         "txid": txid, "already": already, "captured_at": m.get("captured_at"), "carried": carried})
             info["bytes"] += int(m.get("size") or 0)
             info["already" if already else "swept"] += 1
+            if carried and not already:
+                info["carried"] += 1
+        except LockLost:
+            raise                # a builder that lost its lock stops here; it was counted as one entry's failure before
         except Exception as e:   # P-B: a torn sidecar or any per-entry error is COUNTED and NAMED; the build goes on
             info["failed"] += 1
             info.setdefault("failures", []).append(f"{meta.name}: {type(e).__name__}: {str(e)[-300:]}")
@@ -852,8 +1147,10 @@ def _reclaim_verified(home: Path, plan: list[dict], report: dict) -> int:
 
 def _finish_sweep(home: Path, staging: Path, eid: str, plan: list[dict], report: dict) -> None:
     """After publish: bring the candidate's new ciphertext into the home's archive/ (content-addressed; existing files are
-    left alone) and write one receipt per swept entry. Receipts are the last write, so a crash here re-sweeps next time."""
-    from .spool import write_sweep_receipt
+    left alone) and write one receipt per swept entry. Receipts are the last write, so a crash here leaves the entry
+    staged; the next build finds its record already archived. A capture kept during the sweep (2026-12-20) has its
+    ciphertext and key on the home already; its carry is removed here, just before its receipt."""
+    from .spool import write_sweep_receipt, carry_path
     copied = {"archive": 0, "keys": 0}
     for sub in ("archive", "keys"):   # the ciphertext AND its wrapped key: a record without its key is unrecoverable
         src = staging / sub; dst = home / sub
@@ -863,17 +1160,28 @@ def _finish_sweep(home: Path, staging: Path, eid: str, plan: list[dict], report:
                 if f.is_file() and not (dst / f.name).exists():
                     shutil.copy2(f, dst / f.name); copied[sub] += 1
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    receipts = 0; keyless = []
+    receipts = 0; keyless = []; carries_removed = 0
     for e in plan:
         # a receipt is written ONLY when the record's key is on the home: fail closed, the entry stays staged otherwise
         if not e["txid"] or not (home / "keys" / f"{e['txid']}.key").is_file():
             keyless.append(e["txid"] or Path(e["meta"]).name); continue
+        # the record is in the published index now, so its carry goes, and BEFORE the receipt: a kill between the two
+        # leaves a staged entry that the next build finds already archived, never a receipted entry with a stray copy
+        # of its snapshot beside it
+        try:
+            carry_path(Path(e["meta"])).unlink(); carries_removed += 1
+        except FileNotFoundError:
+            pass
         write_sweep_receipt(Path(e["meta"]), {"schema": 1, "epoch_id": eid, "txid": e["txid"], "already_archived": e["already"],
                                               "bytes": e["bytes"], "sha256": e["sha256"], "swept_at": at})
         receipts += 1
-    report["sweep"]["ciphertext_files_copied"] = copied["archive"]
-    report["sweep"]["key_files_copied"] = copied["keys"]
+    # files this build put on the home: here, and earlier as each capture was kept (the key of a kept capture is
+    # already there, so the loop above finds nothing to copy for it)
+    kept_files = report["sweep"].get("kept_files") or {}
+    report["sweep"]["ciphertext_files_copied"] = copied["archive"] + int(kept_files.get("archive", 0))
+    report["sweep"]["key_files_copied"] = copied["keys"] + int(kept_files.get("keys", 0))
     report["sweep"]["receipts"] = receipts
+    report["sweep"]["carries_removed"] = carries_removed
     if keyless:
         report["sweep"]["no_receipt_key_missing"] = keyless
     # P-D (CSO 2026-09-16): the spool must DRAIN, not double. A receipted payload is reclaimed only after this build
@@ -1018,14 +1326,18 @@ def build(
 
             # increment 2 (2026-09-16, CSO mine 2026-09-15T18:46Z: 306 MB / 29 captures staged and read by nothing):
             # sweep the home's capture spool into the CANDIDATE through the legacy `archive capture` path, which the
-            # staging home takes because it carries no epochs/CURRENT. Ciphertext lands in staging/archive/ and is copied
-            # into home/archive/ only after publish; receipts are written only then, so a failed build leaves every
-            # entry staged and the next build re-sweeps (the Archiver skips an already-captured payload).
+            # staging home takes because it carries no epochs/CURRENT. Receipts are written only after publish, so a
+            # failed build leaves every entry staged. Since 2026-12-20 (K-0725) each archived capture is also KEPT as
+            # the sweep goes: its record in a carry sidecar beside the spool entry, its ciphertext and wrapped key on
+            # the home. The next build takes a kept capture from its carry and archives only the rest; before that a
+            # failed or killed build lost the whole sweep and the next one archived every capture again.
             # P-F (CSO 2026-09-16): the archive index is not derived from sources, so a --full candidate would drop it;
             # carry the prior epoch's archive tables into the candidate before the sweep (discoverability survives).
             if prior_db is not None and not delta:
                 report["archive_index_carried"] = _carry_archive_index(prior_db, staging_db)
-            swept_plan = _sweep_spool(home, staging, lbrain_bin, lock, report, dim=int(getattr(cfg, "embedding_dim", 0) or 0)) if sweep else []
+            swept_plan = _sweep_spool(home, staging, lbrain_bin, lock, report, dim=int(getattr(cfg, "embedding_dim", 0) or 0),
+                                      embed_ident="%s:%s:%s" % (getattr(cfg, "embedding_provider", ""), getattr(cfg, "embedding_model", ""),
+                                                                getattr(cfg, "embedding_dim", ""))) if sweep else []
             lock.heartbeat()
             if captures_on and captures_root is not None:
                 # after the sweep: the candidate's served captures, exactly (new ones written, shredded/superseded/excluded

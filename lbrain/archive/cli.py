@@ -534,13 +534,14 @@ def sweep_status(as_json):
 
     Read-only. Reports staged (awaiting build), swept (receipted), bytes, the capture time range, and whether the
     passphrase the sweep needs is available. Born of the 2026-09-15 finding that captures were staged and never read."""
-    from ..spool import STAGING_DIRNAME, staged_items, swept_items, sweep_receipt_path
+    from ..spool import STAGING_DIRNAME, staged_items, swept_items, sweep_receipt_path, carry_path
 
     home = Path(CONFIG_DIR)
     try:
         staged = staged_items(home); swept = swept_items(home)
+        kept = sum(1 for m in staged if carry_path(m).is_file())
     except Exception as e:   # a status command answers even when the spool is unreadable
-        staged, swept = [], []; spool_err = f"{type(e).__name__}: {str(e)[:120]}"
+        staged, swept, kept = [], [], 0; spool_err = f"{type(e).__name__}: {str(e)[:120]}"
     else:
         spool_err = None
     def _meta(m):
@@ -557,7 +558,8 @@ def sweep_status(as_json):
     have_pass = bool(raw)
     rep = {"home": str(home), "spool": str(home / STAGING_DIRNAME), "staged": len(staged), "staged_bytes": total,
            "staged_sessions": len(sessions), "oldest": times[0] if times else None, "newest": times[-1] if times else None,
-           "swept": len(swept), "passphrase": pp_state, "passphrase_configured": have_pass,
+           "swept": len(swept), "kept_by_an_unpublished_build": kept,
+           "passphrase": pp_state, "passphrase_configured": have_pass,
            "next_build_would": ("nothing to sweep" if not staged else
                                ("skip the sweep: no archive passphrase (LBRAIN_ARCHIVE_PASSPHRASE)" if not have_pass else
                                 ("attempt to archive %d capture(s), %d bytes AFTER resolving the gcp-secret reference; if the resolver fails the captures stay staged (status does not resolve it)" % (len(staged), total)
@@ -569,6 +571,9 @@ def sweep_status(as_json):
     click.echo(f"  spool:            {rep['spool']}")
     click.echo(f"  staged:           {rep['staged']} capture(s), {total} bytes, {rep['staged_sessions']} session(s)"
                + (f", {rep['oldest']} → {rep['newest']}" if times else ""))
+    if kept:
+        click.echo(f"  of those staged:  {kept} already archived by a build that did not publish (ciphertext and key on this "
+                   "home, record in a .carry.json); the next build takes them from there")
     click.echo(f"  swept:            {rep['swept']} (receipted; ciphertext under archive/)")
     click.echo(f"  passphrase:       {pp_state}")
     if spool_err: click.secho(f"  spool:            unreadable — {spool_err}", fg="yellow")
