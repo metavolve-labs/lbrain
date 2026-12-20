@@ -413,9 +413,13 @@ def shred(txid, yes, soft):
     # CSO defect 2 (2026-11-19): the record's plaintext TWIN (its captured-session document, when
     # index_captured_snapshots wrote one) goes in THIS call, before anything that can refuse, and is tombstoned so
     # no later build writes it back. Its index rows go at the next `lbrain epoch build` (reported there).
+    from ..write_gates import WriteGateError
     try:
         from .captured import shred_twin
         gone = shred_twin(Path(CONFIG_DIR), cfg, txid)
+    except WriteGateError as e:   # W1/W2 refusal is rc=2, as in _open: nothing was removed and no tombstone written
+        click.secho(f"✗ {e}", fg="red")
+        sys.exit(2)
     except Exception as e:
         click.secho(f"✗ could not remove the captured-session document for {txid}: {type(e).__name__}: {e}", fg="red")
         sys.exit(1)

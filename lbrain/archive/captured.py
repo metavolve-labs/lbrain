@@ -258,23 +258,60 @@ def is_tombstoned(root: Path, txid: str) -> bool:
 def shred_twin(home: Path, cfg, txid: str) -> list[str]:
     """CSO defect 2 (2026-11-19): `lbrain shred` destroys a record's key; the record's plaintext TWIN (its captured-
     session document) must go in the same call. Unlinks every ``captured-session-*.md`` whose frontmatter txid is
-    ``txid`` and writes a tombstone (``<root>/.shredded/<txid>``, an empty file: the txid only, no content), so no
-    later build writes the document again. Returns the unlinked paths. The index rows go at the next build."""
-    from ..spool import _write_then_rename
+    ``txid`` and writes a tombstone (``<root>/.shredded/<txid>``), so no later build writes the document again.
+    Returns the unlinked paths. The index rows go at the next build.
 
-    root = captures_root_for(home, cfg)
-    if not txid or not root.is_dir():
+    K-0914 (2026-12-20, CSO Option A): the tombstone is the ONE mark of the owner's intent to shred, so it is written
+    ALWAYS, the captures root and its ``.shredded`` folder created (0700) when they do not exist yet. Before this it was
+    written only when the root existed, and a home that never indexed captured sessions kept no mark of the shred.
+    The file holds the txid and the time of the shred, never a title or any text of the record. Creating the root
+    does not switch the captured-documents feature on: the root becomes a source only when
+    ``index_captured_snapshots`` is on (``Config.load``, ``epoch_build.build``). The home's write gates (W1 home
+    coherence, W2 seat identity) run first, so a refused home gets no tombstone and loses no document."""
+    from ..spool import _write_then_rename
+    from ..write_gates import check_write_target
+
+    if not txid:
         return []
+    if txid in (".", "..") or Path(txid).name != txid or "\x00" in txid:
+        raise ValueError(f"not a transaction id: {txid!r} (a tombstone is named by the id; it must be one path part)")
+    check_write_target(cfg, Path(home))
+    root = captures_root_for(home, cfg)
     gone = []
-    for p in sorted(root.glob(f"{DOC_PREFIX}*.md")):
-        if _doc_txid(p) == txid:
-            p.unlink()
-            gone.append(str(p))
+    if not root.is_dir():
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    else:
+        for p in sorted(root.glob(f"{DOC_PREFIX}*.md")):
+            if _doc_txid(p) == txid:
+                p.unlink()
+                gone.append(str(p))
     t = root / TOMBSTONE_DIR
-    t.mkdir(mode=0o700, exist_ok=True)
+    t.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not (t / txid).is_file():
-        _write_then_rename(t / txid, b"")
+        when = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _write_then_rename(t / txid, json.dumps({"txid": txid, "shredded_at": when}).encode("utf-8"))
     return gone
+
+
+def _staged_entry_of(home: Path, cfg, txid: str) -> Path | None:
+    """The meta of a staged (complete, unreceipted) spool entry whose payload is the record ``txid`` in the PUBLISHED
+    index (matched by source hash), or None. Best-effort: None whenever the index cannot be read."""
+    from ..spool import staged_items
+    try:
+        from ..epoch import current_epoch_id, resolve_db_path
+        if current_epoch_id(Path(home)) is None:
+            return None
+        con = _connect_ro(resolve_db_path(Path(home), cfg.db_path), True)
+        try:
+            row = con.execute("SELECT source_hash FROM archives WHERE txid = ?", (txid,)).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    sha = str((row["source_hash"] if row is not None else "") or "")
+    if not sha:
+        return None
+    return next((m for m in staged_items(Path(home)) if str(_read_json(m).get("sha256") or "") == sha), None)
 
 
 def shred_epoch_lines(home: Path, cfg, txid: str, gone: list[str]) -> list[str]:
@@ -296,10 +333,7 @@ def shred_epoch_lines(home: Path, cfg, txid: str, gone: list[str]) -> list[str]:
         a = (f"plaintext captured-session document for {txid} removed for good: {', '.join(gone)} "
              f"(tombstoned at {root / TOMBSTONE_DIR / txid}; no build writes it back). The encrypted record, its key "
              "and its `lbrain recall` snapshot REMAIN: the archive key shred is refused on an epoch home.")
-    elif not root.is_dir():
-        a = (f"no captured-session documents exist on this home (none for {txid}). The encrypted record, its key and "
-             "its `lbrain recall` snapshot REMAIN: the archive key shred is refused on an epoch home.")
-    else:
+    else:   # (K-0914: shred_twin now always makes the root and the tombstone, so there is no "no root" case here)
         a = (f"no plaintext captured-session document existed for {txid} (tombstoned at {root / TOMBSTONE_DIR / txid} "
              "so none is ever written). The encrypted record, its key and its `lbrain recall` snapshot REMAIN: the "
              "archive key shred is refused on an epoch home.")
@@ -311,10 +345,18 @@ def shred_epoch_lines(home: Path, cfg, txid: str, gone: list[str]) -> list[str]:
         b = ("to complete the shred on this epoch home, run: " + " && ".join(steps)
              + "  (the build's keyless-receipt heal then marks the record shredded in the new epoch and purges its "
                "recall snapshot, FTS row and vectors; epochs retained from before keep their copy until pruned)")
+    elif (staged := _staged_entry_of(home, cfg, txid)) is not None:
+        # K-0914: a staged, unreceipted entry of this record (a build published it and was stopped before the
+        # receipt). The tombstone just written is enough: the next build marks the record shredded, removes its key
+        # and the staged payload, and receipts the entry as shredded, so the payload is never archived again.
+        b = (f"to complete the shred on this epoch home, run: lbrain epoch build  (the record's payload is still "
+             f"staged as {staged.name}; with the tombstone the build marks the record shredded in the new epoch, purges "
+             "its recall snapshot, FTS row and vectors, removes its key and the staged payload, and receipts the entry "
+             "as shredded; epochs retained from before keep their copy until pruned)")
     else:
         b = (f"to complete the shred on this epoch home, run: shred -u {key}  (the record is undecryptable from that "
-             "moment; it has no spool receipt, so no build purges its recall snapshot: that needs the archive's "
-             "epoch-compatible staging, not in this engine version)")
+             "moment; it has no spool receipt and no staged payload, so no build purges its recall snapshot: that "
+             "needs the archive's epoch-compatible staging, not in this engine version)")
     lines = [a, b]
     try:
         from ..epoch import current_epoch_id, resolve_db_path
