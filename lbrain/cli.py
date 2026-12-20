@@ -2798,6 +2798,8 @@ def epoch_build_cmd(full, confirm_source_removed, prune_unreachable, confirm_del
                        f"{sw['bytes']} bytes; {sw.get('receipts', 0)} receipt(s), {sw.get('ciphertext_files_copied', 0)} ciphertext file(s) copied")
             for f in sw.get("failures", []):
                 click.secho(f"    ✗ {f}", fg="red")
+    if report.get("captures_root"):   # K-0916: the root this build read (shred tombstones, captured documents)
+        click.echo(f"  captures root: {report['captures_root']}")
     cdocs = report.get("captured_docs")
     if cdocs:   # index_captured_snapshots: what the build wrote, skipped, backfilled, dropped or deleted, by name
         import json as _json

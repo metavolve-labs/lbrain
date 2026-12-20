@@ -430,6 +430,11 @@ def shred(txid, yes, soft):
     except Exception as e:
         click.secho(f"✗ could not remove the captured-session document for {txid}: {type(e).__name__}: {e}", fg="red")
         sys.exit(1)
+    # K-0916 (CSO 2026-12-20T06:32Z): name the root this shred used. A `~` value follows the HOME of the process that
+    # reads it, so a shred and a build under two HOMEs read two roots; printed here and in the build, that shows.
+    from .captured import captures_root_for
+    click.echo(f"  captures root: {os.path.abspath(captures_root_for(Path(CONFIG_DIR), cfg))} "
+               f"(the tombstone for {txid} is under it)")
     from ..epoch import current_epoch_id
     from .captured import same_bytes_lines
     if current_epoch_id(Path(CONFIG_DIR)) is not None:

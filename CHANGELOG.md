@@ -7,6 +7,9 @@
   same root and the shred sticks. When the old reading (the current folder) names a different folder that exists,
   `lbrain shred` and `lbrain epoch build` print one line naming both folders (the build also puts it in its report
   as `captures_root_moved`); nothing is moved.
+- `lbrain shred` and `lbrain epoch build` now name the absolute captures root they used (shred in its lines; the
+  build in its output and in its report as `captures_root`). A `~` value still follows the HOME of the process that
+  reads it, so a shred and a build run under two HOMEs read two roots; with both named, that shows on the first run.
 - **A shred now sticks against a staged capture of the same record.** On an epoch home `lbrain shred` refuses to
   remove the key, and a staged payload of the shredded record could be archived again by a later build. `lbrain shred`
   now always writes its tombstone (`<captures root>/.shredded/<txid>`, holding only the id and the time), creating the
