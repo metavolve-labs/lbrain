@@ -766,8 +766,9 @@ def _captured_docs(home: Path, cfg, db: Path, report: dict, *, phase: str, remov
 # so a wrapped key on the home that no published index names always has a carry that names it. The next build checks
 # the carry against the entry and the files, and puts the record into its own candidate without archiving again.
 # The entry stays STAGED throughout: receipts are still written only after publish, and the carry is removed just
-# before its entry's receipt. A carry that fails any check is dropped (its key first, unless an index row holds that
-# id) and the capture is archived again as before.
+# before its entry's receipt. A carry that fails any check is dropped (its key first, unless the candidate or the
+# published index holds that id) and the capture is archived again as before. A carry with no staged entry is dropped
+# the same way at the start of the sweep.
 _TXID_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 _CARRY_SCHEMA = 1
 
@@ -811,11 +812,31 @@ def _copy_whole(src: Path, dst: Path, lock=None) -> None:
         raise
 
 
+def _published_names(home: Path, txid: str) -> bool:
+    """Does the PUBLISHED epoch's index hold a row with this id (served or shredded)? True also when that cannot be
+    read: a key is removed only when both the candidate and the published index are known not to name it (the
+    candidate is a copy of the published index today, but a key's life must not rest on that copy; CSO 2026-12-20)."""
+    try:
+        eid = current_epoch_id(Path(home))
+        if eid is None:
+            return False                      # nothing is published on this home
+        db = Path(home) / "epochs" / eid / "brain.db"
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
+                return False
+            return con.execute("SELECT 1 FROM archives WHERE txid = ?", (txid,)).fetchone() is not None
+        finally:
+            con.close()
+    except Exception:
+        return True
+
+
 def _drop_carry(home: Path, cpath: Path, txid: str, indexed: bool) -> None:
     """Discard a carry. Its wrapped key leaves the home FIRST, unless an index row holds that id (then the key belongs
     to that record and is not ours to remove): a key that nothing names would be a record no listing shows and no
     `lbrain shred` can reach. The ciphertext stays (additive; without its key it cannot be read)."""
-    if txid and _TXID_RE.match(txid) and not indexed:
+    if txid and _TXID_RE.match(txid) and not indexed and not _published_names(home, txid):
         from .archive.crypto import Keystore
         kd = Path(home) / "keys"
         if kd.is_dir():
@@ -1004,10 +1025,34 @@ def _sweep_spool(home: Path, staging: Path, lbrain_bin: str, lock, report: dict,
                   "carried": 0, "kept": 0, "kept_files": {"archive": 0, "keys": 0}}
     report["sweep"] = info
     staged_names = {p.name for p in items}
-    stray = [c.name for c in carry_files(home)
-             if c.name[: -len(CARRY_SUFFIX)] + META_SUFFIX not in staged_names]
-    if stray:   # a carry whose entry is gone or already receipted: named, never used, never removed here
-        info["carries_without_a_staged_entry"] = stray
+    # A carry whose entry is gone (withdrawn, the spool cleaned) or already receipted is of no use to any build. Left
+    # there, its key would be a record that no listing shows and no `lbrain shred` reaches (CSO 2026-12-20). It is
+    # dropped here, its key first unless the candidate or the published index names that id; each is named.
+    for c in carry_files(home):
+        if c.name[: -len(CARRY_SUFFIX)] + META_SUFFIX in staged_names:
+            continue
+        try:
+            try:
+                stray_txid = str(json.loads(c.read_text(encoding="utf-8")).get("txid") or "")
+            except Exception:
+                stray_txid = ""
+            named = False
+            sdb = staging / "brain.db"
+            if stray_txid and sdb.is_file():
+                con = sqlite3.connect(f"file:{sdb}?mode=ro", uri=True)
+                try:
+                    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
+                        named = con.execute("SELECT 1 FROM archives WHERE txid = ?", (stray_txid,)).fetchone() is not None
+                finally:
+                    con.close()
+            had_key = bool(_TXID_RE.match(stray_txid)) and (Path(home) / "keys" / f"{stray_txid}.key").is_file()
+            _drop_carry(home, c, stray_txid, named)
+            gone = had_key and not (Path(home) / "keys" / f"{stray_txid}.key").is_file()
+            info.setdefault("stray_carries_removed", []).append(c.name + (" (its key removed)" if gone else ""))
+        except LockLost:
+            raise
+        except Exception as e:
+            info.setdefault("stray_carries_left", []).append(f"{c.name}: {type(e).__name__}: {str(e)[:120]}")
     if not items:
         return []
     passphrase = ""

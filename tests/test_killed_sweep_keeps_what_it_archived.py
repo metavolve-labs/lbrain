@@ -13,7 +13,8 @@ capture again from nothing: what a sweep archives lived only in the build's cand
       stays, the carry goes with the receipt
   K5  a carry never brings back a shredded record
   K6  a builder that lost its lock stops the sweep (it was counted as one entry's failure before)
-  K7  a carry with no staged entry is named in the report and left alone
+  K7  a carry with no staged entry is removed, and its key with it unless the candidate or the published index names it
+  K11 a dropped carry never takes a key the published index names, even when the candidate does not hold that row
   K8  a capture the candidate holds no files for is swept as before, only not kept
   K10 a carry that cannot be judged (its check raises) costs the entry nothing: it is archived as before
   K9  the key is the last write: a kill before it leaves a carry and no key, and the next build drops that carry and
@@ -271,12 +272,46 @@ def test_k6_a_builder_that_lost_its_lock_stops_the_sweep(tmp_path, monkeypatch, 
         eb._sweep_spool(home, _candidate(tmp_path, "s"), "lbrain", None, {}, dim=DIM, embed_ident=IDENT)
 
 
-def test_k7_a_carry_with_no_staged_entry_is_named_and_left_alone(tmp_path, monkeypatch, pw):
-    home = tmp_path / "home"; _stage(home, [b"a staged capture"])
-    stray = staging_dir(home) / ("f" * 32 + CARRY_SUFFIX)
-    stray.write_text(json.dumps({"schema": 1, "txid": "S" * 43}))
-    plan, sw = _sweep(home, _candidate(tmp_path, "s"), monkeypatch, [])
-    assert sw["carries_without_a_staged_entry"] == [stray.name] and stray.is_file() and len(plan) == 1
+def _publish(home: Path, db: Path, eid: str = "E1") -> None:
+    import shutil
+    d = home / "epochs" / eid; d.mkdir(parents=True)
+    shutil.copy2(db, d / "brain.db"); (home / "epochs" / "CURRENT").write_text(eid)
+
+
+def test_k7_a_carry_with_no_staged_entry_is_removed_and_its_key_with_it_unless_an_index_names_it(tmp_path, monkeypatch, pw):
+    """CSO 2026-12-20: a stray carry's key would be a record no listing shows and no shred reaches."""
+    home, meta, a, txid = _one_kept(tmp_path, monkeypatch)
+    payload = meta.with_name(meta.name[: -len(META_SUFFIX)] + PAYLOAD_SUFFIX)
+    payload.unlink(); meta.unlink()                              # the entry is withdrawn; its carry and key are left
+    _stage(home, [b"another staged capture"])
+    plan, sw = _sweep(home, _candidate(tmp_path, "building-b"), monkeypatch, [])
+    assert sw["stray_carries_removed"] == [carry_path(meta).name + " (its key removed)"] and len(plan) == 1
+    assert not carry_path(meta).exists() and not (home / "keys" / f"{txid}.key").exists()
+
+    # the same, but the PUBLISHED index names that id: the carry goes, the key is that record's and stays
+    home2 = tmp_path / "second"; (tmp_path / "x").mkdir()
+    monkeypatch.chdir(tmp_path)
+    metas = _stage(home2, [b"a capture that was published"])
+    a2 = _candidate(tmp_path / "x", "building-a")
+    plan2, _ = _sweep(home2, a2, monkeypatch, [])
+    _publish(home2, a2 / "brain.db")
+    metas[0].with_name(metas[0].name[: -len(META_SUFFIX)] + PAYLOAD_SUFFIX).unlink(); metas[0].unlink()
+    _, sw2 = _sweep(home2, _candidate(tmp_path / "x", "building-b"), monkeypatch, [])   # an EMPTY candidate
+    assert sw2["stray_carries_removed"] == [carry_path(metas[0]).name]
+    assert (home2 / "keys" / f"{plan2[0]['txid']}.key").is_file() and not carry_path(metas[0]).exists()
+
+
+def test_k11_a_dropped_carry_keeps_a_key_the_published_index_names_even_when_the_candidate_does_not(tmp_path, monkeypatch, pw):
+    """CSO 2026-12-20: a kill after publish, then the embedding model changed. The record is live and published; the
+    candidate here does not hold it. Its key must stay."""
+    home, meta, a, txid = _one_kept(tmp_path, monkeypatch)
+    _publish(home, a / "brain.db")                               # published, killed before the receipt
+    calls: list = []
+    plan, sw = _sweep(home, _candidate(tmp_path, "building-b"), monkeypatch, calls, ident="local:another-model:4")
+    assert "another embedding model" in sw["carries_not_used"][0]
+    assert (home / "keys" / f"{txid}.key").is_file()             # the published record can still be read
+    assert crypto.decrypt((home / "archive" / f"{txid}.bin").read_bytes(), (home / "keys" / f"{txid}.key").read_bytes(), "pw") \
+        == b"only one capture"
 
 
 def test_k8_a_capture_the_candidate_holds_no_files_for_is_swept_but_not_kept(tmp_path, monkeypatch, pw):
