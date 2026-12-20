@@ -37,9 +37,10 @@ _SAFE = re.compile(r"[^A-Za-z0-9._-]")
 
 
 def captures_root_for(home: Path, cfg) -> Path:
-    """The captures root for a NAMED home (the build's home, never the caller's CONFIG_DIR)."""
-    explicit = str(getattr(cfg, "captured_snapshots_root", "") or "")
-    return Path(explicit).expanduser() if explicit else Path(home) / "captures"
+    """The captures root for a NAMED home (the build's home, never the caller's CONFIG_DIR). One reading for every
+    caller: ``config.resolve_captures_root`` (a relative value is joined to the home; K-0916)."""
+    from ..config import resolve_captures_root
+    return resolve_captures_root(Path(home), getattr(cfg, "captured_snapshots_root", "") or "")
 
 
 # ---------------------------------------------------------------------------- spool facts

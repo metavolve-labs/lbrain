@@ -700,8 +700,9 @@ def _shred_in_candidate(staging_db: Path, txid: str, dim: int) -> None:
 
 
 def _captures_root(home: Path, cfg) -> Path | None:
-    explicit = str(getattr(cfg, "captured_snapshots_root", "") or "")
-    return Path(explicit).expanduser() if explicit else Path(home) / "captures"
+    """The same reading as `lbrain shred` (archive.captured.captures_root_for): ``config.resolve_captures_root``."""
+    from .config import resolve_captures_root
+    return resolve_captures_root(Path(home), getattr(cfg, "captured_snapshots_root", "") or "")
 
 
 def _drop_missing_captured(db_path: Path, root: Path, embedding_dim: int,
@@ -1342,6 +1343,11 @@ def build(
     # inventory, its deletion manifest, its collapse check and its coverage -- exactly when the switch is on.
     captures_on = bool(getattr(cfg, "index_captured_snapshots", False))
     captures_root = _captures_root(home, cfg)
+    from .config import captures_root_moved_line
+    moved = captures_root_moved_line(home, getattr(cfg, "captured_snapshots_root", "") or "")
+    if moved:   # K-0916: a home that relied on the old (current-folder) reading is named, never moved in silence
+        report["captures_root_moved"] = moved
+        print(f"[lbrain] WARNING: epoch build: {moved}", file=sys.stderr)
     captures_credited: set[str] = set()       # abs paths of captured documents this build removed ON PURPOSE
     captures_credited_rel: set[str] = set()
     # the operator's explicit list of path-less sessions to backfill (empty = none: such captures stay unindexed)

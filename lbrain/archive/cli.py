@@ -410,6 +410,10 @@ def shred(txid, yes, soft):
         click.echo("  Aborted.")
         return
     cfg = Config.load()
+    from ..config import captures_root_moved_line
+    moved = captures_root_moved_line(Path(CONFIG_DIR), cfg.captured_snapshots_root)
+    if moved:   # K-0916: the tombstone goes under the new reading; say so when the old one names another folder
+        click.secho(f"  {moved}", fg="yellow")
     # CSO defect 2 (2026-11-19): the record's plaintext TWIN (its captured-session document, when
     # index_captured_snapshots wrote one) goes in THIS call, before anything that can refuse, and is tombstoned so
     # no later build writes it back. Its index rows go at the next `lbrain epoch build` (reported there).

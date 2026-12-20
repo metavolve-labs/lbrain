@@ -180,6 +180,47 @@ def _same_dir(a: Path, b: Path) -> bool:
         return str(a) == str(b)
 
 
+def resolve_captures_root(home: Path, value: str | os.PathLike | None) -> Path:
+    """THE reading of ``captured_snapshots_root`` (K-0916, CSO 2026-12-20T05:55Z): every reader (shred, the epoch
+    build, Config) calls this, so they name the same folder from any working directory. Empty: ``<home>/captures``.
+    ``~`` is expanded as before (it follows the HOME of the process that reads it). A value that is still relative
+    after that is joined to the HOME, never to the current folder: before this a shred and a build run from two
+    different folders wrote and read two different roots, and the shred did not stick."""
+    v = str(value or "")
+    if not v:
+        return Path(home) / "captures"
+    p = Path(v).expanduser()
+    return p if p.is_absolute() else Path(home) / p
+
+
+def captures_root_old_reading(home: Path, value: str | os.PathLike | None) -> Path | None:
+    """The folder the OLD reading of a relative ``captured_snapshots_root`` (joined to the current folder) gives, when
+    it is an EXISTING folder and not the one ``resolve_captures_root`` gives now; else None. A home that relied on the
+    old reading is named (one line, by the caller), never moved in silence."""
+    v = str(value or "")
+    if not v:
+        return None
+    p = Path(v).expanduser()
+    if p.is_absolute():
+        return None
+    old = Path.cwd() / p
+    try:
+        if not old.is_dir() or old.resolve() == resolve_captures_root(home, v).resolve():
+            return None
+    except OSError:
+        return None
+    return old
+
+
+def captures_root_moved_line(home: Path, value: str | os.PathLike | None) -> str | None:
+    old = captures_root_old_reading(home, value)
+    if old is None:
+        return None
+    return (f"captured_snapshots_root = {str(value)!r} is relative: it now names {resolve_captures_root(home, value)} "
+            f"(joined to the home), not {old} (joined to the current folder, the reading before this engine version); "
+            "move that folder's contents, or set an absolute path, if this home used it")
+
+
 @dataclass
 class Config:
     sources: list[Path] = field(default_factory=list)
@@ -346,8 +387,9 @@ class Config:
     db_path: Path = field(default_factory=lambda: DB_PATH)
 
     def captures_root(self) -> Path:
-        """The reserved source root for captured-session snapshot documents."""
-        return Path(self.captured_snapshots_root).expanduser() if self.captured_snapshots_root else CONFIG_DIR / "captures"
+        """The reserved source root for captured-session snapshot documents (of the home this config was loaded
+        from, CONFIG_DIR; resolved by ``resolve_captures_root`` like every other reader)."""
+        return resolve_captures_root(CONFIG_DIR, self.captured_snapshots_root)
 
     def __post_init__(self):
         # Validate on every construction — catches a poisoned GEMINI_BASE_URL env
