@@ -74,6 +74,10 @@ What it adds on top of the gate (each a 2026-09-01/02 scar):
 - **`--cso-verdict` is a required argument** — an independent artifact verdict is an INPUT
   to a release (VD-01); the verdict reference goes into the tag message, and release.yml
   refuses a tag whose message doesn't name one.
+  The verdict is on the files' contents, not on an archive's hash: the release run builds its own
+  archives, so the published hashes differ from the verdict copy's. After publication, download the
+  wheel and sdist from the index and compare them file by file with the copies the verdict was
+  given on; every file must be byte-identical (CSO 2026-12-07).
 
 Dispatch release.yml **at the tag**, watch the run to its conclusion, then verify from
 PyPI in a fresh venv before any announcement — the "After publishing" section above, now
