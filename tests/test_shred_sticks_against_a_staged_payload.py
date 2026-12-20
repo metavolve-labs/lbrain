@@ -24,6 +24,10 @@ intent from the tombstone `lbrain shred` writes (<captures root>/.shredded/<txid
   T12 a row whose txid is not a transaction id ("../x") is skipped by the sweep's shred: no tombstone or key path read
   T13 shred and the build name the same captures root for the same config (default, custom absolute, "~", relative),
       and a shred sticks on a home with a custom root
+  T14 (K-0916) a relative root: a shred run from one folder and a build run from another leave ONE tombstone, under
+      the home, and the build reads it; the build names the existing folder the old reading gave
+  T15 (K-0916) one reading for shred, build and Config from any folder; the moved line fires only when the old
+      reading is an existing, other folder, and the shred command prints it
 """
 import hashlib
 import json
@@ -531,3 +535,75 @@ def test_t13_a_shred_sticks_on_a_home_with_a_custom_captures_root(tmp_path, monk
     plan, report = _sweep(home, b, monkeypatch, calls, captures_root=eb._captures_root(home, cfg))
     assert calls == [] and [e["shredded"] for e in plan] == [True] and _live(b / "brain.db") == []
     assert not (home / "keys" / f"{txid}.key").exists()
+
+
+# ------------------------------------------------------------------------------------------------------------ T14
+# K-0916 (CSO 2026-12-20T05:55Z): a relative captured_snapshots_root is joined to the HOME, never the current folder.
+
+def test_t14_a_relative_root_shred_from_one_folder_and_build_from_another_leave_one_tombstone_the_build_reads(
+        tmp_path, monkeypatch):
+    from lbrain.config import Config
+    home = tmp_path / "lbrain-home"; src = tmp_path / "src"; src.mkdir(); home.mkdir(exist_ok=True)
+    (src / "a.md").write_text("# doc\n\nhello relative root\n")
+    (home / "config.toml").write_text(f'db_path = "{home}/brain.db"\nembedding_provider = "local"\nembedding_dim = 384\n'
+                                      f'captured_snapshots_root = "caps"\nsources = [\n  "{src}",\n]\n')
+    monkeypatch.setenv("LBRAIN_ARCHIVE_PASSPHRASE", "e2e-pass"); monkeypatch.delenv("LBRAIN_SEAT", raising=False)
+    shred_dir = tmp_path / "where-shred-ran"; build_dir = tmp_path / "where-build-ran"
+    shred_dir.mkdir(); build_dir.mkdir()
+    (build_dir / "caps").mkdir()                     # the OLD reading from the build's folder: an existing, other folder
+    (meta,) = _stage(home, [b'{"type": "user", "message": {"content": "relative root line"}}\n'])
+    monkeypatch.chdir(build_dir)
+    monkeypatch.setattr(eb, "_finish_sweep", lambda *a, **k: (_ for _ in ()).throw(Killed()))
+    with pytest.raises(Killed):
+        eb.build(home, Config.load(), lbrain_bin=_bin(tmp_path), keep=5, delta=False)
+    monkeypatch.setattr(eb, "_finish_sweep", _real_finish)
+    (txid,) = _live(home / "epochs" / (home / "epochs" / "CURRENT").read_text().strip() / "brain.db")
+
+    out = subprocess.run([_bin(tmp_path), "shred", "--txid", txid, "--yes"], cwd=shred_dir,
+                         env={**os.environ, "LBRAIN_HOME": str(home)}, capture_output=True, text=True)
+    text = out.stdout + out.stderr
+    assert "is relative: it now names" not in text, text          # no old folder where the shred ran: no line
+    found = sorted(p for p in tmp_path.rglob(txid) if p.parent.name == TOMBSTONE_DIR)
+    assert found == [home / "caps" / TOMBSTONE_DIR / txid]           # ONE tombstone, under the home
+
+    rep = eb.build(home, Config.load(), lbrain_bin=_bin(tmp_path), keep=5, delta=True)
+    sw = rep["sweep"]
+    assert rep["published"] and sw["shredded"] == 1 and sw["swept"] == 0, sw   # the build read that tombstone
+    assert not _payload(meta).exists() and json.loads(sweep_receipt_path(meta).read_text())["shredded"] is True
+    moved = rep["captures_root_moved"]                                 # and named the folder the old reading gave
+    assert str(home / "caps") in moved and str(build_dir / "caps") in moved
+    assert list((build_dir / "caps").iterdir()) == []                  # nothing was written there
+
+
+# ------------------------------------------------------------------------------------------------------------ T15
+
+def test_t15_the_moved_line_fires_only_for_an_existing_other_folder(tmp_path, monkeypatch):
+    from lbrain import config
+    from lbrain.archive.captured import captures_root_for
+    home = tmp_path / "home"; home.mkdir()
+    elsewhere = tmp_path / "elsewhere"; elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    cfg = SimpleNamespace(captured_snapshots_root="caps", db_path=home / "brain.db")
+    # one reading everywhere, from any folder: shred, build and Config
+    assert captures_root_for(home, cfg) == eb._captures_root(home, cfg) == home / "caps"
+    monkeypatch.setattr(config, "CONFIG_DIR", home)
+    assert config.Config(captured_snapshots_root="caps").captures_root() == home / "caps"
+    assert config.captures_root_moved_line(home, "caps") is None        # the old folder does not exist
+    (elsewhere / "caps").mkdir()
+    line = config.captures_root_moved_line(home, "caps")
+    assert line and str(home / "caps") in line and str(elsewhere / "caps") in line
+    monkeypatch.chdir(home)                                               # the old and new reading are one folder
+    (home / "caps").mkdir()
+    assert config.captures_root_moved_line(home, "caps") is None
+    monkeypatch.chdir(elsewhere)
+    for value in ("", str(elsewhere / "caps")):                          # empty, or absolute: nothing to say
+        assert config.captures_root_moved_line(home, value) is None
+
+    # the shred command prints it (in its own folder, where the old reading exists)
+    h2 = tmp_path / "lbrain-home"; h2.mkdir(exist_ok=True)
+    (h2 / "config.toml").write_text(f'db_path = "{h2 / "brain.db"}"\ncaptured_snapshots_root = "caps"\n')
+    out = subprocess.run([_bin(tmp_path), "shred", "--txid", "Q" * 43, "--yes"], cwd=elsewhere,
+                         env={**os.environ, "LBRAIN_HOME": str(h2)}, capture_output=True, text=True)
+    text = " ".join((out.stdout + out.stderr).split())
+    assert f"now names {h2 / 'caps'}" in text and f"not {elsewhere / 'caps'}" in text, text
+    assert (h2 / "caps" / TOMBSTONE_DIR / ("Q" * 43)).is_file() and list((elsewhere / "caps").iterdir()) == []
