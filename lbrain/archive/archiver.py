@@ -24,6 +24,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 import time
@@ -538,6 +539,14 @@ class ArchiveResult:
     degraded: str = ""     # why a vector or the chunks are missing, in words; "" when nothing is missing
 
 
+DELTA_HEADER = (b"LBRAIN-CHAIN-DELTA v1: this record is ONE LINK of a session "
+                b"chain, not the session. Retrieve it with a chain-aware lbrain.\n")
+
+
+# Set by an epoch build for the captures it runs: the home whose archive/ and keys/ hold the links of earlier builds.
+CHAIN_HOME_ENV = "LBRAIN_CHAIN_HOME"
+
+
 def _source_hash(payload: bytes) -> str:
     """Stable content id of the PLAINTEXT — the dedup key for idempotent capture."""
     return hashlib.sha256(payload).hexdigest()
@@ -566,7 +575,9 @@ class Archiver:
     def archive(self, payload: bytes, *, title: str, passphrase: str,
                 namespace: str | None = None, extra_tags: dict | None = None,
                 snapshot_model: str | None = None, skip_if_exists: bool = False,
-                force_extractive: bool = False) -> ArchiveResult:
+                force_extractive: bool = False,
+                kind: str = "full", prev_txid: str = "", result_hash: str = "",
+                snapshot_source: bytes | None = None) -> ArchiveResult:
         """Encrypt the full session → transport.put → wrap+store the key → snapshot →
         index the snapshot. The full record is permanent and verifiable; the snapshot is
         the cheap searchable surface that points back to it by txid.
@@ -587,7 +598,12 @@ class Archiver:
                     transport=existing["transport"], source_hash=src_hash, skipped=True,
                 )
 
-        payload_env, key_env = crypto.encrypt(payload, passphrase)
+        # Mixed fleet: a delta's encrypted payload opens with
+        # a plain header, so an OLD engine retrieving the link by txid shows
+        # the warning first instead of silently serving a fragment.
+        # Chain-aware retrieve strips it.
+        stored_payload = DELTA_HEADER + payload if kind == "delta" else payload
+        payload_env, key_env = crypto.encrypt(stored_payload, passphrase)
 
         tags = {
             "App-Name": "LBrain",
@@ -599,6 +615,9 @@ class Archiver:
         }
         if extra_tags:
             tags.update({str(k): str(v) for k, v in extra_tags.items()})
+        tags["LBrain-Kind"] = kind
+        if prev_txid:
+            tags["LBrain-Prev-Txid"] = prev_txid
 
         txid = self.transport.put(payload_env, tags)
         del payload_env   # the encrypted copy is on disk; do not hold it through the snapshot
@@ -608,7 +627,7 @@ class Archiver:
 
         # The payload goes to the snapshot as BYTES: a transcript is rendered line by line, never decoded whole (a
         # 724 MB session cost 6.7 GB that way and its capture was throttled to a stop by a 3 GB service ceiling).
-        snapshot = make_snapshot(payload, self.cfg, model=snapshot_model, force_extractive=force_extractive)
+        snapshot = make_snapshot(payload if snapshot_source is None else snapshot_source, self.cfg, model=snapshot_model, force_extractive=force_extractive)
 
         # 1. THE RECORD FIRST: payload, key, row and text index are committed before anything slow. A process that dies
         #    while embedding (seconds, for a local model; a harness cancelling its SessionEnd hook is enough) leaves a
@@ -623,7 +642,12 @@ class Archiver:
             n_bytes=len(payload),
             created=time.time(),
             transport=self.transport.name,
-            source_hash=src_hash,
+            # The id of the WHOLE session this capture stands for, on a delta too: exact lookup, the sweep's carry and
+            # the shred rules all find a capture by the hash of the payload that was staged, never of a fragment.
+            source_hash=result_hash or src_hash,
+            kind=kind, prev_txid=prev_txid,
+            result_hash=result_hash or src_hash,
+            total_bytes=len(snapshot_source) if snapshot_source is not None else len(payload),
         )
 
         # 2. THE VECTORS SECOND, AND WHOLE: derived index data. They are computed outside any transaction, then written
@@ -724,6 +748,181 @@ class Archiver:
         db.execute("RELEASE SAVEPOINT capture_optional")
         return True
 
+    # ---- anchor-and-delta capture ------------------------------------
+    # Measured on a scaled synthetic session (45 MB growing 0.5-3 MB per
+    # capture, 30 captures): 8 records / 4 MB stored 223 MB,
+    # 16 records / 32 MB stored 71 MB, delta-always 45 MB, full copies 696 MB.
+    # The wider bound keeps a lost link's blast radius at 16 steps / 32 MB.
+    ANCHOR_EVERY_RECORDS = 16
+    ANCHOR_EVERY_BYTES = 32_000_000
+
+    def archive_capture(self, payload: bytes, *, title: str, passphrase: str,
+                        namespace: str | None = None, extra_tags: dict | None = None,
+                        force_extractive: bool = False,
+                        anchor_every_records: int | None = None,
+                        anchor_every_bytes: int | None = None) -> ArchiveResult:
+        """Capture one session as an anchor or a delta against its live chain.
+
+        The predecessor is re-read HERE, at archive time (the sweep-time
+        re-check for racing captures): two payloads staged against the same
+        predecessor are archived one after the other, so the second deltas
+        onto the first's result or anchors — the chain cannot fork. The
+        prefix is proven by content hash, never by size or mtime, and
+        WITHOUT decrypting the predecessor: the head row records
+        the whole hash and the whole length, so capture hashes the first N
+        bytes of the new payload and compares. Decryption is for recovery."""
+        namespace = namespace or getattr(self.cfg, "archive_namespace", "private")
+        rows = [r for r in self.astore.session_records(title, namespace)
+                if (r["kind"] or "full") in ("anchor", "delta")]
+        whole_hash = _source_hash(payload)
+        if not rows:
+            return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
+                                extra_tags=extra_tags, skip_if_exists=True,
+                                force_extractive=force_extractive, kind="anchor",
+                                result_hash=whole_hash)
+        head = rows[-1]
+        if any(r["prev_txid"] == head["txid"] for r in rows):
+            head = next(r for r in reversed(rows)
+                        if not any(x["prev_txid"] == r["txid"] for x in rows))
+        # A broken chain heals in full at the next capture: walk the links
+        # back from the head checking each payload and key EXISTS (a stat
+        # and a key read — no decryption). A lost row, blob or key anchors.
+        _by = {r["txid"]: r for r in rows}
+        _cur, _seen, _intact = head, set(), True
+        while _cur is not None and _cur["txid"] not in _seen:
+            _seen.add(_cur["txid"])
+            try:
+                if not self._link_on_disk(_cur["txid"]):
+                    _intact = False; break
+            except Exception:
+                _intact = False; break
+            if (_cur["kind"] or "full") == "anchor":
+                break
+            _cur = _by.get(_cur["prev_txid"] or "")
+        if not _intact or _cur is None or (_cur["kind"] or "full") != "anchor":
+            return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
+                                extra_tags=extra_tags, force_extractive=force_extractive,
+                                kind="anchor", result_hash=whole_hash)
+        if whole_hash == head["result_hash"]:
+            existing = self.astore.get_archive(head["txid"])
+            return ArchiveResult(txid=existing["txid"], namespace=existing["namespace"],
+                                 title=existing["title"], n_bytes=existing["n_bytes"],
+                                 snapshot=existing["snapshot"], snapshot_chars=len(existing["snapshot"]),
+                                 transport=existing["transport"], source_hash=whole_hash, skipped=True)
+        prev_len = int(head["total_bytes"] or 0)
+        if not prev_len:
+            prev_bytes, rep = self.retrieve_chain(head["txid"], passphrase)
+            prev_len = len(prev_bytes) if rep.get("complete") else 0
+            if not prev_len:
+                return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
+                                    extra_tags=extra_tags, force_extractive=force_extractive,
+                                    kind="anchor", result_hash=whole_hash)
+        if len(payload) < prev_len or _source_hash(payload[:prev_len]) != head["result_hash"]:
+            return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
+                                extra_tags=extra_tags, force_extractive=force_extractive,
+                                kind="anchor", result_hash=whole_hash)
+        every_records = self.ANCHOR_EVERY_RECORDS if anchor_every_records is None else anchor_every_records
+        every_bytes = self.ANCHOR_EVERY_BYTES if anchor_every_bytes is None else anchor_every_bytes
+        since_anchor, seen_anchor = [], False
+        for r in reversed(rows):
+            if (r["kind"] or "full") == "anchor":
+                seen_anchor = True
+                break
+            since_anchor.append(r)
+        if not seen_anchor or len(since_anchor) >= every_records or sum(r["n_bytes"] for r in since_anchor) >= every_bytes:
+            return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
+                                extra_tags=extra_tags, force_extractive=force_extractive,
+                                kind="anchor", result_hash=whole_hash)
+        return self.archive(payload[prev_len:], title=title, passphrase=passphrase,
+                            namespace=namespace, extra_tags=extra_tags,
+                            force_extractive=force_extractive, kind="delta",
+                            prev_txid=head["txid"], result_hash=whole_hash,
+                            snapshot_source=payload)
+
+    def _link_on_disk(self, txid: str) -> bool:
+        """Are this link's wrapped key and ciphertext there? An epoch build archives into a staging home that holds
+        only what THIS build wrote; the earlier links are on the home being built, which the build names in
+        ``CHAIN_HOME_ENV``. Both places are only looked at, never written or decrypted."""
+        places = [(self.keystore, getattr(self.transport, "archive_dir", None))]
+        prior = os.environ.get(CHAIN_HOME_ENV, "")
+        if prior and (Path(prior) / "keys").is_dir():
+            places.append((Keystore(Path(prior) / "keys"), Path(prior) / "archive"))
+        for keys, blobs in places:
+            if keys.get(txid) is not None and (blobs is None or (blobs / f"{txid}.bin").is_file()):
+                return True
+        return False
+
+    def retrieve_chain(self, txid: str, passphrase: str):
+        """Rebuild the session ending at txid, by rule (d).
+
+        Returns (plaintext, report): follow prev_txid BACK from the record
+        asked for to its anchor, then apply forward, the whole hash verified
+        after each step. Legacy 'full' rows are never walked or decrypted
+        unless the record asked for IS one — a session with
+        dozens of legacy wholes costs one chain, not every whole it ever had.
+        The report names where it stopped."""
+        asked = self.astore.get_archive(txid)
+        if asked is None:
+            raise crypto.CryptoError(f"no archive record for {txid}")
+        kind = asked["kind"] or "full"
+        if kind not in ("anchor", "delta"):
+            data = self.retrieve(txid, passphrase)
+            ok = _source_hash(data) == (asked["result_hash"] or asked["source_hash"] or _source_hash(data))
+            return data, {"txid": txid, "recovered_bytes": len(data), "head": txid,
+                          "anchor": txid, "applied": [txid], "complete": ok,
+                          "stopped_at": None if ok else txid,
+                          "reason": "" if ok else "hash mismatch"}
+        by_txid = {r["txid"]: r for r in
+                   self.astore.session_records(asked["title"], asked["namespace"])}
+        chain, cur, seen = [], asked, set()
+        while cur is not None and cur["txid"] not in seen:
+            seen.add(cur["txid"])
+            chain.append(cur)
+            if (cur["kind"] or "full") == "anchor":
+                break
+            cur = by_txid.get(cur["prev_txid"] or "")
+        chain.reverse()
+        state, head, anchor_txid, applied = b"", None, None, []
+        stopped_at, reason = None, ""
+        if not chain or (chain[0]["kind"] or "full") != "anchor":
+            stopped_at = chain[0]["txid"] if chain else txid
+            reason = "chain has no anchor in the table"
+            chain = chain[1:] if chain else []
+        for r in chain:
+            k = r["kind"] or "full"
+            if k == "anchor":
+                try:
+                    data = self.retrieve(r["txid"], passphrase)
+                except Exception:
+                    stopped_at, reason = r["txid"], "anchor unreadable (missing payload or key)"
+                    continue
+                want = r["result_hash"] or r["source_hash"]
+                if want and _source_hash(data) != want:
+                    stopped_at, reason = r["txid"], "anchor hash mismatch"
+                    continue
+                state, head, anchor_txid = data, r, r["txid"]
+                applied.append(r["txid"]); stopped_at, reason = None, ""
+            else:
+                if head is None or r["prev_txid"] != head["txid"]:
+                    stopped_at, reason = r["txid"], "delta has no complete predecessor in hand"
+                    continue
+                try:
+                    delta = self.retrieve(r["txid"], passphrase)
+                except Exception:
+                    stopped_at, reason = r["txid"], "delta unreadable (missing payload or key)"
+                    continue
+                candidate = state + delta
+                if _source_hash(candidate) != (r["result_hash"] or ""):
+                    stopped_at, reason = r["txid"], "delta hash mismatch"
+                    continue
+                state, head = candidate, r
+                applied.append(r["txid"]); stopped_at, reason = None, ""
+        report = {"txid": txid, "recovered_bytes": len(state),
+                  "head": head["txid"] if head else None, "anchor": anchor_txid,
+                  "applied": applied, "complete": stopped_at is None and head is not None and head["txid"] == txid,
+                  "stopped_at": stopped_at, "reason": reason}
+        return state, report
+
     def _check_float(self, txid: str) -> dict | None:
         """Float guard (off unless ``arweave_float_min_ar`` > 0). Reads the paying wallet's
         balance after a write; below the floor, or when the balance cannot be read, warns on
@@ -765,7 +964,11 @@ class Archiver:
                 "The permanent ciphertext (if any) is unrecoverable without its key."
             )
         payload_env = self.transport.get(txid)
-        return crypto.decrypt(payload_env, key_env, passphrase)
+        data = crypto.decrypt(payload_env, key_env, passphrase)
+        row = self.astore.get_archive(txid)
+        if row is not None and (row["kind"] or "full") == "delta" and data.startswith(DELTA_HEADER):
+            return data[len(DELTA_HEADER):]
+        return data
 
     def shred(self, txid: str, purge_snapshot: bool = True) -> bool:
         """Crypto-shred: destroy the local key → the permanent ciphertext is now
@@ -775,9 +978,37 @@ class Archiver:
 
         Note: this only achieves true erasure if ``~/.lbrain/keys/`` is not backed up
         elsewhere (a backed-up wrapped key + the passphrase can still recover the payload)."""
+        # Shred on a chain: a record later links name as
+        # predecessor is load-bearing. Refuse, naming the way out: shred the
+        # newest anchor to take its whole later chain first, or shred links
+        # from the head backwards. Heads and legacy wholes shred as before.
+        row = self.astore.get_archive(txid)
+        if row is not None:
+            later = [r for r in self.astore.session_records(row["title"], row["namespace"])
+                     if r["prev_txid"] == txid]
+            if later:
+                raise crypto.CryptoError(
+                    f"{txid} is the predecessor of {len(later)} later chain link(s); shredding "
+                    "it would silently break the chain. To erase the session: "
+                    "lbrain shred --session \"<title>\". To erase links only, shred "
+                    "from the head backwards.")
         had_key = self.keystore.shred(txid)
         self.astore.mark_archive_shredded(txid, purge_snapshot=purge_snapshot)
         return had_key
+
+    def shred_session(self, title: str, namespace: str | None = None,
+                      purge_snapshot: bool = True) -> int:
+        """Erase a whole session: every key of the session,
+        head first — anchors, deltas and legacy wholes — each marked shredded.
+        Returns how many records were erased."""
+        namespace = namespace or getattr(self.cfg, "archive_namespace", "private")
+        rows = self.astore.session_records(title, namespace)
+        count = 0
+        for r in reversed(rows):
+            self.keystore.shred(r["txid"])
+            self.astore.mark_archive_shredded(r["txid"], purge_snapshot=purge_snapshot)
+            count += 1
+        return count
 
 
 def _decode_text(payload: bytes) -> str:

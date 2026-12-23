@@ -27,11 +27,43 @@ CREATE TABLE IF NOT EXISTS archives (
     created       REAL NOT NULL DEFAULT 0,
     transport     TEXT NOT NULL DEFAULT 'local',
     source_hash   TEXT NOT NULL DEFAULT '',
+    kind          TEXT NOT NULL DEFAULT 'full',
+    prev_txid     TEXT NOT NULL DEFAULT '',
+    result_hash   TEXT NOT NULL DEFAULT '',
     shredded      INTEGER NOT NULL DEFAULT 0,
     embedded      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_archives_source ON archives(source_hash);
 """
+
+
+# A session capture is an anchor (the whole session) or a delta (the bytes appended since the link before it). Any other
+# row is "full": one whole capture that belongs to no chain.
+CHAIN_KINDS = ("anchor", "delta")
+_CHAIN_DEFAULTS = {"kind": "full", "prev_txid": "", "result_hash": "", "total_bytes": 0}
+
+
+def _with_chain_fields(row) -> dict | None:
+    """The row as a dict with the chain columns present: an index written before chains existed does not have them."""
+    if row is None:
+        return None
+    out = {**_CHAIN_DEFAULTS, **dict(row)}
+    out["kind"] = out["kind"] or "full"
+    return out
+
+
+def _served_chain(links: list) -> list:
+    """The links of one session's served chain, head first: of the chains it has, the one whose anchor is newest."""
+    by_txid = {r["txid"]: r for r in links}
+    pointed = {r["prev_txid"] for r in links if r["prev_txid"]}
+    paths = []
+    for head in [r for r in links if r["txid"] not in pointed] or links[-1:]:
+        path, seen, cur = [], set(), head
+        while cur is not None and cur["txid"] not in seen:
+            seen.add(cur["txid"]); path.append(cur)
+            cur = by_txid.get(cur["prev_txid"]) if cur["prev_txid"] else None
+        paths.append(path)
+    return max(paths, key=lambda p: (p[-1]["created"], p[-1]["archive_id"], p[0]["created"], p[0]["archive_id"]))
 
 
 class ArchiveStore:
@@ -56,6 +88,28 @@ class ArchiveStore:
         if cols and "source_hash" not in cols:
             self.db.execute("ALTER TABLE archives ADD COLUMN source_hash TEXT NOT NULL DEFAULT ''")
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_archives_source ON archives(source_hash)")
+        # Chain columns: pre-chain rows default
+        # to kind='full' and stay readable with no conversion (see migration note).
+        for col in ("kind", "prev_txid", "result_hash"):
+            if cols and col not in cols:
+                try:
+                    self.db.execute(f"ALTER TABLE archives ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+                    if col == "kind":
+                        self.db.execute("UPDATE archives SET kind = 'full' WHERE kind = ''")
+                except Exception as e:
+                    if "readonly" not in str(e) and "read-only" not in str(e):
+                        raise
+                    # read-only publish (epoch home): the build migrates staging instead
+        if cols and "total_bytes" not in cols:
+            # On an epoch-managed home the published brain is opened read-only;
+            # a migration there must not fail the open. The
+            # epoch build's staging candidate is writable and is where this
+            # runs; a published table already carries the columns from there.
+            try:
+                self.db.execute("ALTER TABLE archives ADD COLUMN total_bytes INTEGER NOT NULL DEFAULT 0")
+            except Exception as e:
+                if "readonly" not in str(e) and "read-only" not in str(e):
+                    raise
         self.db.execute(
             f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_archives USING vec0(embedding float[{self.embedding_dim}])"
         )
@@ -105,17 +159,21 @@ class ArchiveStore:
             self._in_batch = False
 
     def insert_archive(self, *, txid, namespace, title, snapshot, tags, n_bytes,
-                       created, transport, snapshot_txid="", source_hash="") -> int:
+                       created, transport, snapshot_txid="", source_hash="",
+                       kind="full", prev_txid="", result_hash="", total_bytes=0) -> int:
         """Mirror a permanent archive's snapshot into the index (the card-catalog
         entry). Idempotent on txid — re-archiving identical content updates in place."""
         cur = self.db.execute(
             "INSERT INTO archives (txid, snapshot_txid, namespace, title, snapshot, tags, "
-            "n_bytes, created, transport, source_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "n_bytes, created, transport, source_hash, kind, prev_txid, result_hash, total_bytes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(txid) DO UPDATE SET snapshot=excluded.snapshot, title=excluded.title, "
             "tags=excluded.tags, namespace=excluded.namespace, snapshot_txid=excluded.snapshot_txid, "
-            "source_hash=excluded.source_hash, shredded=0, embedded=0",
+            "source_hash=excluded.source_hash, kind=excluded.kind, prev_txid=excluded.prev_txid, "
+            "result_hash=excluded.result_hash, total_bytes=excluded.total_bytes, shredded=0, embedded=0",
             (txid, snapshot_txid, namespace, title, snapshot,
-             json.dumps(tags), n_bytes, created, transport, source_hash),
+             json.dumps(tags), n_bytes, created, transport, source_hash,
+             kind, prev_txid, result_hash, total_bytes),
         )
         # Refresh the FTS row for this txid.
         self.db.execute("DELETE FROM fts_archives WHERE txid = ?", (txid,))
@@ -154,7 +212,13 @@ class ArchiveStore:
         search: the largest capture is the session's record whether or not it has vectors. ``"vector"`` is for vector
         recall and for dropping derived chunks: a capture with NO vector and NO chunks (its embedding was cut off, or
         no embedder was there) cannot displace one that has them, so the keeper is the largest INDEXED capture of the
-        session; when none is indexed it is the largest, as on the record route."""
+        session; when none is indexed it is the largest, as on the record route.
+
+        Chain records (kind anchor/delta) are not ordered by size, because a delta is small by design. A session that
+        has a chain is served by its chain HEAD: the last link of the chain whose anchor is newest. Every other row of
+        that session (older anchors, links behind the head, whole captures from before the chain) is superseded FOR
+        SERVING ONLY; chain retrieval still walks them by txid. The vector route applies the same guard as above: when
+        the head has no vectors, the newest indexed link behind it is served, else the largest indexed whole capture."""
         if route not in ("record", "vector"):
             raise ValueError(f"superseded_ids: route is 'record' or 'vector', not {route!r}")
         return ArchiveStore._supersession(self, route)[0]   # by class: read paths pass a bare namespace holding .db
@@ -162,27 +226,47 @@ class ArchiveStore:
     def _supersession(self, route: str) -> tuple[set[int], dict[int, int]]:
         """(superseded ids, {vector keeper id: record keeper id} for each session whose vector keeper is NOT its newest
         capture). The second is empty on the record route."""
+        # A published index written before chains existed is read as it is: it has no kind or prev_txid to select.
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(archives)")}
+        chain_cols = "kind, prev_txid" if {"kind", "prev_txid"} <= cols else "'full' AS kind, '' AS prev_txid"
         rows = self.db.execute(
-            "SELECT archive_id, title, namespace, n_bytes, created, embedded FROM archives "
+            f"SELECT archive_id, txid, title, namespace, n_bytes, created, embedded, {chain_cols} FROM archives "
             "WHERE shredded = 0 AND title != ''"
         ).fetchall()
-        chunked = self.chunked_archive_ids() if route == "vector" else set()
+        chunked = ArchiveStore.chunked_archive_ids(self) if route == "vector" else set()
+
+        def indexed(r) -> bool:
+            return bool(r["embedded"]) or r["archive_id"] in chunked
+
         best: dict[tuple[str, str], tuple[int, float, int]] = {}
         best_indexed: dict[tuple[str, str], tuple[int, float, int]] = {}
+        links: dict[tuple[str, str], list] = {}
         for r in rows:
             key = (r["title"], r["namespace"])
+            if r["kind"] in CHAIN_KINDS:
+                links.setdefault(key, []).append(r)
+                continue
             cand = (r["n_bytes"], r["created"], r["archive_id"])
             if key not in best or cand > best[key]:
                 best[key] = cand
-            if route == "vector" and (r["embedded"] or r["archive_id"] in chunked):
+            if route == "vector" and indexed(r):
                 if key not in best_indexed or cand > best_indexed[key]:
                     best_indexed[key] = cand
+        record = {key: cand[2] for key, cand in best.items()}
+        vector = {key: cand[2] for key, cand in best_indexed.items()}
+        for key, chain in links.items():
+            path = _served_chain(chain)
+            record[key] = path[0]["archive_id"]
+            if route == "vector":
+                near = next((r["archive_id"] for r in path if indexed(r)), None)
+                if near is not None:
+                    vector[key] = near
         keep, behind = set(), {}
-        for key, cand in best.items():
-            served = best_indexed.get(key, cand)
-            keep.add(served[2])
-            if served[2] != cand[2]:
-                behind[served[2]] = cand[2]
+        for key, newest in record.items():
+            served = vector.get(key, newest)
+            keep.add(served)
+            if served != newest:
+                behind[served] = newest
         return {r["archive_id"] for r in rows if r["archive_id"] not in keep}, behind
 
     # ---- chunked archive vectors (2026-10-17) ------------------------------------------------------------------
@@ -288,8 +372,14 @@ class ArchiveStore:
                 break
         return out
 
+    def session_records(self, title: str, namespace: str) -> list:
+        """Every live row of one session (chain links and whole captures), oldest first."""
+        return [_with_chain_fields(r) for r in self.db.execute(
+            "SELECT * FROM archives WHERE title = ? AND namespace = ? AND shredded = 0 "
+            "ORDER BY created, archive_id", (title, namespace))]
+
     def get_archive(self, txid: str):
-        return self.db.execute("SELECT * FROM archives WHERE txid = ?", (txid,)).fetchone()
+        return _with_chain_fields(self.db.execute("SELECT * FROM archives WHERE txid = ?", (txid,)).fetchone())
 
     def mark_archive_shredded(self, txid: str, purge_snapshot: bool = True) -> None:
         """Mark an archive crypto-shredded (its key has been destroyed).

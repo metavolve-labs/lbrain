@@ -260,13 +260,14 @@ def _source_digest(docs: dict[str, str]) -> str:
 
 
 def _run_cli(args: list[str], staging_home: Path, lbrain_bin: str,
-             lock=None, hb_interval: float = 10.0) -> str:
+             lock=None, hb_interval: float = 10.0, extra_env: dict | None = None) -> str:
     """Run a pipeline stage in the staging home, HEARTBEATING the builder lock
     while it runs (CSO R1: a real embed runs minutes; heartbeating only between
     stages let a live builder go stale mid-stage and be seized). A LockLost from
     the heartbeat propagates and aborts the build — the R1b-correct outcome."""
     env = dict(os.environ)
     env["LBRAIN_HOME"] = str(staging_home)
+    env.update(extra_env or {})
     proc = subprocess.Popen([lbrain_bin, *args], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     last_hb = time.monotonic()
@@ -771,7 +772,8 @@ def _captured_docs(home: Path, cfg, db: Path, report: dict, *, phase: str, remov
 # published index holds that id) and the capture is archived again as before. A carry with no staged entry is dropped
 # the same way at the start of the sweep.
 _TXID_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
-_CARRY_SCHEMA = 1
+_CARRY_SCHEMA = 2          # 2: the carry names its record's place in a chain; a schema 1 carry is a whole capture
+_CARRY_READS = (1, 2)
 
 
 def _beat(lock, last: list, every: float = 10.0) -> None:
@@ -892,6 +894,8 @@ def _keep_swept(home: Path, staging: Path, meta: Path, m: dict, txid: str, embed
             carry = {"schema": _CARRY_SCHEMA, "txid": txid, "sha256": m["sha256"], "namespace": row["namespace"],
                      "title": row["title"], "snapshot": row["snapshot"], "tags": row["tags"], "n_bytes": row["n_bytes"],
                      "created": row["created"], "transport": row["transport"], "snapshot_txid": row["snapshot_txid"],
+                     "kind": row["kind"] or "full", "prev_txid": row["prev_txid"], "result_hash": row["result_hash"],
+                     "total_bytes": row["total_bytes"],
                      "embed": embed_ident,
                      "whole": base64.b64encode(bytes(whole[0])).decode() if whole is not None else None,
                      "chunks": chunks, "kept_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
@@ -945,7 +949,7 @@ def _use_carry(home: Path, staging_db: Path, meta: Path, m: dict, dim: int, embe
             _drop_carry(home, cp, txid, same_id is not None)
             return None, False, why
 
-        if c.get("schema") != _CARRY_SCHEMA or not _TXID_RE.match(txid):
+        if c.get("schema") not in _CARRY_READS or not _TXID_RE.match(txid):
             return drop("not a carry this engine reads")
         if not m.get("sha256") or c.get("sha256") != m.get("sha256"):
             return drop("it is not of this entry's payload")
@@ -958,6 +962,10 @@ def _use_carry(home: Path, staging_db: Path, meta: Path, m: dict, dim: int, embe
             return drop("the payload is already archived under another id")
         if same_id is not None:
             return drop("that record was shredded")     # never brought back by a carry
+        if c.get("kind") == "delta":     # a delta is only as good as the link before it
+            before = st.get_archive(str(c.get("prev_txid") or ""))
+            if before is None or before["shredded"]:
+                return drop("the link before it is not in the candidate")
         key_env = crypto.Keystore(Path(home) / "keys").get(txid) if (Path(home) / "keys").is_dir() else None
         if key_env is None:
             return drop("its key is not on the home")
@@ -977,7 +985,9 @@ def _use_carry(home: Path, staging_db: Path, meta: Path, m: dict, dim: int, embe
                 st.insert_archive(txid=txid, namespace=c["namespace"], title=c["title"], snapshot=c["snapshot"],
                                   tags=tags, n_bytes=int(c["n_bytes"]), created=float(c["created"]),
                                   transport=c["transport"], snapshot_txid=c.get("snapshot_txid") or "",
-                                  source_hash=m["sha256"])
+                                  source_hash=m["sha256"], kind=c.get("kind") or "full",
+                                  prev_txid=c.get("prev_txid") or "", result_hash=c.get("result_hash") or m["sha256"],
+                                  total_bytes=int(c.get("total_bytes") or c["n_bytes"]))
                 if whole is not None and len(whole) == dim * 4:
                     st.write_archive_embedding(txid, whole)
                 if chunks and all(len(b) == dim * 4 for _, b in chunks):
@@ -1084,7 +1094,10 @@ def _sweep_spool(home: Path, staging: Path, lbrain_bin: str, lock, report: dict,
     """Archive every staged capture into the staging candidate. Returns the plan (one dict per entry, with the txid the
     capture reported) for `_finish_sweep` after publish. Skips loudly, never silently: no passphrase = nothing swept.
     Smallest payload first, and each capture is kept as it is archived (see the block above), so a build killed in
-    its sweep costs the next build only the captures it had not finished."""
+    its sweep costs the next build only the captures it had not finished.
+
+    Entries are archived one at a time under the build lock, and each capture re-reads its session's chain head in the
+    candidate (Archiver.archive_capture), so two payloads staged against one predecessor never fork the chain."""
     from .spool import staged_items, keyless_receipts, sweep_receipt_path, carry_files, CARRY_SUFFIX, META_SUFFIX
     # increment 2b (2026-09-16, found by the CTO scoping 3b): a receipt whose txid has no local key is FALSE -- the record
     # cannot be decrypted (the first live sweep left every wrapped key in the staging home). Such entries are re-staged:
@@ -1179,7 +1192,8 @@ def _sweep_spool(home: Path, staging: Path, lbrain_bin: str, lock, report: dict,
                 if m.get("session_id"): args += ["--session-id", str(m["session_id"])]
                 if m.get("title"): args += ["--title", str(m["title"])]
                 if m.get("namespace"): args += ["--namespace", str(m["namespace"])]
-                out = _run_cli(args, staging, lbrain_bin, lock=lock)
+                # the candidate holds no earlier ciphertext or keys: a capture that extends a chain looks for them here
+                out = _run_cli(args, staging, lbrain_bin, lock=lock, extra_env={"LBRAIN_CHAIN_HOME": str(Path(home).resolve())})
                 # txids are base64url (LocalTransport: sha256 of the ciphertext, urlsafe), not hex: match any token
                 # CSO P-A/X7: the txid comes ONLY from the capture CLI's machine line `LBRAIN-TXID <id>` (its own line, printed
                 # last), never from prose that a transcript title could imitate; the id must be a 43-char base64url token.
@@ -1216,6 +1230,7 @@ def _reclaim_verified(home: Path, plan: list[dict], report: dict) -> int:
     try:
         from .archive import crypto
         from .archive.archiver import Keystore, LocalTransport
+        from .archive.captured import _chain_bytes_from_home
         from .archive.cli import archive_passphrase
         pw = archive_passphrase()
     except Exception as e:
@@ -1228,7 +1243,10 @@ def _reclaim_verified(home: Path, plan: list[dict], report: dict) -> int:
         try:
             key_env = ks.get(e["txid"])
             if key_env is None: continue
-            data = crypto.decrypt(tr.get(e["txid"]), key_env, pw)
+            # a chain link is judged by the whole session it rebuilds to, from the home's own files and keys
+            data = _chain_bytes_from_home(home, e["txid"], str(e.get("sha256") or ""), pw)
+            if data is None:
+                data = crypto.decrypt(tr.get(e["txid"]), key_env, pw)
             if hashlib.sha256(data).hexdigest() != str(e.get("sha256") or ""): 
                 report["sweep"].setdefault("reclaim_mismatch", []).append(e["txid"]); continue
             if payload.is_file():

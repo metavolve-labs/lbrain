@@ -95,12 +95,22 @@ def full_text(home: Path, txid: str, meta: dict | None) -> str | None:
         except OSError:
             data = None
     if data is None:
+        data = _chain_bytes_from_home(Path(home), txid, want)
+    if data is None:
         try:
             from . import crypto
             from .archiver import Keystore, LocalTransport
             from .config import archive_passphrase
             pw = archive_passphrase()
             key = Keystore(Path(home) / "keys").get(txid) if pw else None
+            if key is not None:
+                _kind = ""
+                try:
+                    _kind = json.loads((Path(home) / "archive" / f"{txid}.tags.json").read_text(encoding="utf-8")).get("LBrain-Kind", "")
+                except Exception:
+                    _kind = ""
+                if _kind == "delta":
+                    key = None   # a delta alone is a fragment
             if key is not None:
                 b = crypto.decrypt(LocalTransport(Path(home) / "archive").get(txid), key, pw)
                 if not want or hashlib.sha256(b).hexdigest() == want:
@@ -113,6 +123,59 @@ def full_text(home: Path, txid: str, meta: dict | None) -> str | None:
     # which is right for a snapshot of how a session began and wrong for "what was decided before the boundary".
     rendered = render_transcript_jsonl(data, cap=10 ** 12)   # bytes in: rendered line by line, never decoded whole
     return keep_newest(rendered if rendered is not None else _decode_text(data))
+
+
+def _chain_bytes_from_home(home: Path, txid: str, want: str = "", passphrase: str | None = None) -> bytes | None:
+    """Rebuild a chain capture from the home's own blobs and keys: walk LBrain-Prev-Txid links in the <txid>.tags.json sidecars
+    from the newest anchor forward, verifying the recorded whole hash where
+    a spool meta still names it. None when this txid is not a readable chain."""
+    import hashlib as _hl
+    try:
+        from . import crypto
+        from .archiver import Keystore, LocalTransport
+        from .config import archive_passphrase
+        pw = passphrase or archive_passphrase()
+        if not pw:
+            return None
+        ks, tr = Keystore(home / "keys"), LocalTransport(home / "archive")
+        def tags_of(t):
+            try:
+                return json.loads((home / "archive" / f"{t}.tags.json").read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+        def plain_of(t):
+            key = ks.get(t)
+            return crypto.decrypt(tr.get(t), key, pw) if key is not None else None
+        tags = tags_of(txid)
+        if tags.get("LBrain-Kind") not in ("anchor", "delta"):
+            return None
+        chain, seen = [txid], {txid}
+        while tags.get("LBrain-Prev-Txid"):
+            prev = tags["LBrain-Prev-Txid"]
+            if prev in seen or len(chain) > 10000:
+                return None   # a link cycle or an absurd chain
+            seen.add(prev)
+            chain.append(prev)
+            tags = tags_of(prev)
+        chain.reverse()
+        if tags_of(chain[0]).get("LBrain-Kind") != "anchor":
+            return None   # never start the state from a delta tail
+        state = b""
+        for i, t in enumerate(chain):
+            b = plain_of(t)
+            if b is None:
+                return None   # never a prefix as the session
+            kind = tags_of(t).get("LBrain-Kind")
+            if kind == "delta":
+                from .archiver import DELTA_HEADER
+                if b.startswith(DELTA_HEADER):
+                    b = b[len(DELTA_HEADER):]
+            state = b if kind == "anchor" or i == 0 else state + b
+        if want and _hl.sha256(state).hexdigest() != want:
+            return None
+        return state
+    except Exception:
+        return None
 
 
 FULL_TEXT_CAP = 1_000_000
