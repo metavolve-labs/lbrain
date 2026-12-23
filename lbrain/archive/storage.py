@@ -145,6 +145,12 @@ class ArchiveStore:
         )
         self.db.commit()
 
+    def remote_copy(self, source_hash: str):
+        """The live record of this exact content stored whole somewhere other than this machine, or None."""
+        return self.db.execute(
+            "SELECT * FROM archives WHERE source_hash = ? AND shredded = 0 AND transport != 'local' "
+            "AND COALESCE(kind, 'full') != 'delta' LIMIT 1", (source_hash,)).fetchone()
+
     def get_archive_by_source(self, source_hash: str):
         """Find a live (non-shredded) archive by the stable hash of its PLAINTEXT
         content. Ciphertext is non-deterministic (random DEK/nonce per encrypt), so
