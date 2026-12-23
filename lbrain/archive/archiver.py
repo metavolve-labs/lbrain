@@ -803,12 +803,15 @@ class Archiver:
             return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
                                 extra_tags=extra_tags, force_extractive=force_extractive,
                                 kind="anchor", result_hash=whole_hash)
-        if whole_hash == head["result_hash"]:
-            existing = self.astore.get_archive(head["txid"])
-            return ArchiveResult(txid=existing["txid"], namespace=existing["namespace"],
-                                 title=existing["title"], n_bytes=existing["n_bytes"],
-                                 snapshot=existing["snapshot"], snapshot_chars=len(existing["snapshot"]),
-                                 transport=existing["transport"], source_hash=whole_hash, skipped=True)
+        # A payload this session already holds is never stored again: the head, an earlier link or a whole capture. An
+        # earlier one counts only when its own way back to an anchor is on disk; otherwise storing it again is a repair.
+        held = [head] + [r for r in reversed(self.astore.session_records(title, namespace))
+                         if r["txid"] != head["txid"]]
+        for r in held:
+            if (r["result_hash"] or r["source_hash"]) == whole_hash and self._rebuildable(r, _by):
+                return ArchiveResult(txid=r["txid"], namespace=r["namespace"], title=r["title"], n_bytes=r["n_bytes"],
+                                     snapshot=r["snapshot"], snapshot_chars=len(r["snapshot"]),
+                                     transport=r["transport"], source_hash=whole_hash, skipped=True)
         prev_len = int(head["total_bytes"] or 0)
         if not prev_len:
             prev_bytes, rep = self.retrieve_chain(head["txid"], passphrase)
@@ -817,6 +820,15 @@ class Archiver:
                 return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
                                     extra_tags=extra_tags, force_extractive=force_extractive,
                                     kind="anchor", result_hash=whole_hash)
+        if len(payload) < prev_len:
+            # Shorter than the head: either an older state that arrived late, or a rewritten session. Only the head's
+            # own text can tell, so this case alone decrypts. An older state is kept whole beside the chain (found by
+            # its hash, never served over the newer text); a rewritten session starts a new chain below.
+            newest, rep = self.retrieve_chain(head["txid"], passphrase)
+            if rep.get("complete") and newest.startswith(payload):
+                return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
+                                    extra_tags=extra_tags, force_extractive=force_extractive,
+                                    kind="full", result_hash=whole_hash)
         if len(payload) < prev_len or _source_hash(payload[:prev_len]) != head["result_hash"]:
             return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
                                 extra_tags=extra_tags, force_extractive=force_extractive,
@@ -839,18 +851,30 @@ class Archiver:
                             prev_txid=head["txid"], result_hash=whole_hash,
                             snapshot_source=payload)
 
+    def _rebuildable(self, row, by_txid: dict) -> bool:
+        """Is every file this record needs on disk: its own, and for a delta every link back to its anchor?"""
+        seen = set()
+        while row is not None and row["txid"] not in seen and self._link_on_disk(row["txid"]):
+            seen.add(row["txid"])
+            if (row["kind"] or "full") != "delta":
+                return True
+            row = by_txid.get(row["prev_txid"] or "")
+        return False
+
     def _link_on_disk(self, txid: str) -> bool:
-        """Are this link's wrapped key and ciphertext there? An epoch build archives into a staging home that holds
-        only what THIS build wrote; the earlier links are on the home being built, which the build names in
-        ``CHAIN_HOME_ENV``. Both places are only looked at, never written or decrypted."""
+        """Are this link's wrapped key and ciphertext there? They are only looked at, never decrypted."""
+        return any(keys.get(txid) is not None and (blobs is None or (blobs / f"{txid}.bin").is_file())
+                   for keys, blobs in self._link_places())
+
+    def _link_places(self) -> list:
+        """(keystore, ciphertext folder) pairs that may hold a link, this home first. An epoch build archives into a
+        staging home that holds only what THIS build wrote; the earlier links are on the home being built, which the
+        build names in ``CHAIN_HOME_ENV``. That home is read, never written."""
         places = [(self.keystore, getattr(self.transport, "archive_dir", None))]
         prior = os.environ.get(CHAIN_HOME_ENV, "")
         if prior and (Path(prior) / "keys").is_dir():
             places.append((Keystore(Path(prior) / "keys"), Path(prior) / "archive"))
-        for keys, blobs in places:
-            if keys.get(txid) is not None and (blobs is None or (blobs / f"{txid}.bin").is_file()):
-                return True
-        return False
+        return places
 
     def retrieve_chain(self, txid: str, passphrase: str):
         """Rebuild the session ending at txid, by rule (d).
@@ -957,13 +981,18 @@ class Archiver:
 
     def retrieve(self, txid: str, passphrase: str) -> bytes:
         """Deep-recall: fetch the full encrypted record by txid and decrypt it."""
-        key_env = self.keystore.get(txid)
+        key_env, payload_env = self.keystore.get(txid), None
+        if key_env is None:
+            for keys, blobs in self._link_places()[1:]:
+                if keys.get(txid) is not None and (blobs / f"{txid}.bin").is_file():
+                    key_env, payload_env = keys.get(txid), (blobs / f"{txid}.bin").read_bytes()
         if key_env is None:
             raise crypto.CryptoError(
                 f"no local key for {txid} — it was crypto-shredded or never archived here. "
                 "The permanent ciphertext (if any) is unrecoverable without its key."
             )
-        payload_env = self.transport.get(txid)
+        if payload_env is None:
+            payload_env = self.transport.get(txid)
         data = crypto.decrypt(payload_env, key_env, passphrase)
         row = self.astore.get_archive(txid)
         if row is not None and (row["kind"] or "full") == "delta" and data.startswith(DELTA_HEADER):
@@ -984,14 +1013,9 @@ class Archiver:
         # from the head backwards. Heads and legacy wholes shred as before.
         row = self.astore.get_archive(txid)
         if row is not None:
-            later = [r for r in self.astore.session_records(row["title"], row["namespace"])
-                     if r["prev_txid"] == txid]
-            if later:
-                raise crypto.CryptoError(
-                    f"{txid} is the predecessor of {len(later)} later chain link(s); shredding "
-                    "it would silently break the chain. To erase the session: "
-                    "lbrain shred --session \"<title>\". To erase links only, shred "
-                    "from the head backwards.")
+            why = self.astore.load_bearing(txid)
+            if why:
+                raise crypto.CryptoError(why)
         had_key = self.keystore.shred(txid)
         self.astore.mark_archive_shredded(txid, purge_snapshot=purge_snapshot)
         return had_key

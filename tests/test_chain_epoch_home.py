@@ -172,3 +172,107 @@ def test_an_unindexed_chain_head_does_not_hide_the_indexed_link_behind_it(tmp_pa
                      (3, "d1", 5, 3.0, 1, "delta", "a"), (4, "d2", 5, 4.0, 0, "delta", "d1")])
     assert ArchiveStore._supersession(ns, "record") == ({1, 2, 3}, {})
     assert ArchiveStore._supersession(ns, "vector") == ({1, 2, 4}, {3: 4})
+
+
+# ---- repeats, late captures, erasing: on a home without builds and through real builds ---------------------------
+
+def _run(shim, home, *args):
+    import os
+    import subprocess
+    p = subprocess.run([str(shim), *args], env={**os.environ, "LBRAIN_HOME": str(home)}, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+def _served(home, eid):
+    from lbrain.archive.captured import served_archives
+    ids = {a["txid"] for a in served_archives(epoch.epoch_db(home, eid), immutable=True)}
+    return [r["total_bytes"] for r in _rows(home, eid) if r["txid"] in ids]
+
+
+def _base() -> bytes:
+    return b"".join(_part(100 + j) for j in range(8))
+
+
+def test_a_repeat_of_an_older_state_is_not_stored_again(tmp_path, monkeypatch):
+    from test_archive import PASS
+    from test_archive_chain import TITLE, _arc, _lines
+    arc, store = _arc(tmp_path, monkeypatch); a, b = _lines(0, 20), _lines(0, 40)
+    legacy = _lines(0, 10)
+    arc.archive(legacy, title=TITLE, passphrase=PASS, force_extractive=True)
+    for p in (a, b):
+        arc.archive_capture(p, title=TITLE, passphrase=PASS, force_extractive=True)
+    before = len(arc.astore.session_records(TITLE, "private"))
+    for p in (a, legacy, b):
+        assert arc.archive_capture(p, title=TITLE, passphrase=PASS, force_extractive=True).skipped
+    rows = arc.astore.session_records(TITLE, "private")
+    assert len(rows) == before
+    assert [r["total_bytes"] for r in rows if r["archive_id"] not in arc.astore.superseded_ids()] == [len(b)]
+    store.close()
+
+
+def test_a_late_older_state_is_kept_whole_and_never_served_across_builds(tmp_path, monkeypatch):
+    home, srcs = _home(tmp_path, monkeypatch); shim = _shim(tmp_path)
+    one = _base(); three = one + _part(1) + _part(2); late = one + _part(1)
+    for cut in (one, three, late):
+        _stage(home, cut); rep = _build(home, srcs, shim)
+    rows = _rows(home, rep["epoch_id"])
+    assert [r["kind"] for r in rows] == ["anchor", "delta", "full"]
+    assert _served(home, rep["epoch_id"]) == [len(three)]
+    assert _payloads(home) == []
+    _stage(home, three + _part(3)); rep = _build(home, srcs, shim)      # the chain goes on from its head
+    assert [r["kind"] for r in _rows(home, rep["epoch_id"])] == ["anchor", "delta", "full", "delta"]
+    assert _served(home, rep["epoch_id"]) == [len(three) + len(_part(3))]
+
+
+def test_a_rewritten_shorter_session_is_served_across_builds(tmp_path, monkeypatch):
+    home, srcs = _home(tmp_path, monkeypatch); shim = _shim(tmp_path)
+    new = _part(50) + _part(51)
+    for cut in (_base(), new):
+        _stage(home, cut); rep = _build(home, srcs, shim)
+    assert [r["kind"] for r in _rows(home, rep["epoch_id"])] == ["anchor", "anchor"]
+    assert _served(home, rep["epoch_id"]) == [len(new)]
+
+
+def test_shredding_a_needed_link_on_an_epoch_home_is_refused_before_anything_changes(tmp_path, monkeypatch):
+    home, srcs = _home(tmp_path, monkeypatch); shim = _shim(tmp_path)
+    for cut in (_base(), _base() + _part(1)):
+        _stage(home, cut); rep = _build(home, srcs, shim)
+    first = _rows(home, rep["epoch_id"])[0]["txid"]
+    rc, out = _run(shim, home, "shred", "--txid", first, "--yes")
+    assert rc == 1 and "predecessor" in out and "shred -u" not in out
+    assert (home / "keys" / f"{first}.key").is_file()
+    assert not list(home.rglob(f".shredded/{first}"))
+
+
+def test_the_one_command_a_session_shred_prints_erases_it_all(tmp_path, monkeypatch):
+    import re
+    import subprocess
+    home, srcs = _home(tmp_path, monkeypatch); shim = _shim(tmp_path)
+    for cut in (_base(), _base() + _part(1)):
+        _stage(home, cut); rep = _build(home, srcs, shim)
+    rows = _rows(home, rep["epoch_id"])
+    _stage(home, _base() + _part(1) + _part(2))
+    _stage(home, _part(70), title="another session")
+    rc, out = _run(shim, home, "shred", "--session", SID, "--namespace", "private", "--yes")
+    assert rc != 0 and out.count("to erase the whole session, run:") == 1 and "still staged" in out
+    cmd = re.search(r"run: (.*?) && lbrain epoch build", out).group(1)
+    subprocess.run(["sh", "-ec", cmd], check=True)
+    rep = _build(home, srcs, shim)
+    assert not [r for r in rows if (home / "keys" / f"{r['txid']}.key").exists()]
+    left = _rows(home, rep["epoch_id"])
+    assert [r["title"] for r in left] == ["another session"]
+
+
+def test_retrieve_of_a_broken_chain_fails_unless_a_part_is_asked_for(tmp_path, monkeypatch):
+    home, srcs = _home(tmp_path, monkeypatch); shim = _shim(tmp_path)
+    for cut in (_base(), _base() + _part(1)):
+        _stage(home, cut); rep = _build(home, srcs, shim)
+    last = _rows(home, rep["epoch_id"])[1]["txid"]
+    out = tmp_path / "o.bin"
+    assert _run(shim, home, "retrieve", "--txid", last, "--out", str(out))[0] == 0
+    assert out.read_bytes() == _base() + _part(1)
+    out.unlink(); (home / "archive" / f"{last}.bin").unlink()
+    rc, _ = _run(shim, home, "retrieve", "--txid", last, "--out", str(out))
+    assert rc == 1 and not out.exists()
+    rc, _ = _run(shim, home, "retrieve", "--txid", last, "--out", str(out), "--partial")
+    assert rc == 0 and out.read_bytes() == _base()

@@ -419,9 +419,11 @@ def test_shred_names_another_served_capture_of_the_same_session(tmp_path, monkey
     _build(home, tmp_path, mp, delta=True)
     old = home / "captures" / "captured-session-sess-quokka-0001.md"
     old_txid = json.loads(old.read_text().split("\ntxid: ", 1)[1].split("\n", 1)[0])
+    # a REWRITTEN session (a new first line): the second capture is whole by itself and needs nothing from the first
     longer = tmp_path / "transcript2.jsonl"
-    longer.write_text((tmp_path / "transcript.jsonl").read_text() + json.dumps(
-        {"type": "user", "timestamp": "2026-11-18T10:00:00Z", "message": {"content": "One more turn after that."}}) + "\n")
+    longer.write_text(json.dumps(
+        {"type": "user", "timestamp": "2026-11-18T08:00:00Z", "message": {"content": "A turn put before the others."}})
+        + "\n" + (tmp_path / "transcript.jsonl").read_text())
     _run(tmp_path, home, "capture", "--from-file", str(longer), "--session-id", "sess-quokka-0001", "--quiet")
     _build(home, tmp_path, mp, delta=True)
     new_txid = json.loads(old.read_text().split("\ntxid: ", 1)[1].split("\n", 1)[0])
@@ -432,6 +434,25 @@ def test_shred_names_another_served_capture_of_the_same_session(tmp_path, monkey
     assert f"no plaintext captured-session document existed for {old_txid}" in text, text
     assert f"another served capture of the same session remains: txid {new_txid}" in text, text
     assert old.is_file()                                              # the newer capture's document is not touched
+
+
+def test_shred_refuses_a_capture_that_a_later_one_of_the_same_session_extends(tmp_path, monkeypatch):
+    mp = monkeypatch
+    home = _captured_home(tmp_path, mp, on=True)
+    _build(home, tmp_path, mp, delta=True)
+    doc = home / "captures" / "captured-session-sess-quokka-0001.md"
+    old_txid = json.loads(doc.read_text().split("\ntxid: ", 1)[1].split("\n", 1)[0])
+    longer = tmp_path / "transcript2.jsonl"
+    longer.write_text((tmp_path / "transcript.jsonl").read_text() + json.dumps(
+        {"type": "user", "timestamp": "2026-11-18T10:00:00Z", "message": {"content": "One more turn after that."}}) + "\n")
+    _run(tmp_path, home, "capture", "--from-file", str(longer), "--session-id", "sess-quokka-0001", "--quiet")
+    _build(home, tmp_path, mp, delta=True)
+    before = doc.read_text()
+    assert "One more turn after that." in before          # the document of a delta holds the whole session
+    out = _run(tmp_path, home, "shred", "--txid", old_txid, "--yes", check=False)
+    text = out.stdout + out.stderr
+    assert out.returncode == 1 and "predecessor of 1 later chain link" in text and "shred -u" not in text, text
+    assert doc.read_text() == before
 
 
 def test_condition5_the_cap_keeps_the_newest_turns(tmp_path, monkeypatch):

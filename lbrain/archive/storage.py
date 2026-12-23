@@ -378,6 +378,18 @@ class ArchiveStore:
             "SELECT * FROM archives WHERE title = ? AND namespace = ? AND shredded = 0 "
             "ORDER BY created, archive_id", (title, namespace))]
 
+    def load_bearing(self, txid: str) -> str:
+        """Why this record must not be shredded alone ("" when it may be): a later link of its session needs it."""
+        row = ArchiveStore.get_archive(self, txid)
+        if row is None or not row["title"]:
+            return ""
+        later = [r for r in ArchiveStore.session_records(self, row["title"], row["namespace"]) if r["prev_txid"] == txid]
+        if not later:
+            return ""
+        return (f"{txid} is the predecessor of {len(later)} later chain link(s); without it every later capture of the "
+                "session becomes unreadable. To erase the session: lbrain shred --session \"<title>\". To erase links "
+                "only, shred from the head backwards.")
+
     def get_archive(self, txid: str):
         return _with_chain_fields(self.db.execute("SELECT * FROM archives WHERE txid = ?", (txid,)).fetchone())
 

@@ -413,6 +413,64 @@ def same_bytes_lines(home: Path, cfg, txid: str) -> list[str]:
             "readable after this shred; shred that record too to remove it."]
 
 
+def staged_of_session(home: Path, title: str, namespace: str, rows: list) -> tuple[list[str], list[str]]:
+    """(steps, lines) for captures of a session that are staged and not archived yet: the next build would archive them,
+    so erasing the session must remove them. One whose bytes are already a record in ``rows`` is left out: its record's
+    tombstone makes the build remove it."""
+    import shlex
+
+    from ..spool import META_SUFFIX, PAYLOAD_SUFFIX, staged_items
+    known = {str(r["source_hash"] or "") for r in rows}
+    steps, lines = [], []
+    for meta in staged_items(Path(home)):
+        m = _read_json(meta)
+        if str(m.get("title") or "") != title or str(m.get("namespace") or namespace) != namespace:
+            continue
+        if str(m.get("sha256") or "") in known:
+            continue
+        payload = meta.with_name(meta.name[: -len(META_SUFFIX)] + PAYLOAD_SUFFIX)
+        steps.append(f"shred -u {shlex.quote(str(payload))} {shlex.quote(str(meta))}")
+        lines.append(f"a capture of this session is still staged ({meta.name}, {m.get('size')} bytes, captured "
+                     f"{m.get('captured_at')}): the next `lbrain epoch build` archives it unless it is removed first")
+    return steps, lines
+
+
+def session_shred_epoch_lines(home: Path, title: str, namespace: str, rows: list, gone: list[str]) -> list[str]:
+    """What `lbrain shred --session` says on an EPOCH home, where the command itself cannot destroy a key: what is gone,
+    what remains, and ONE command that erases the whole session (staged captures, staged copies, every key, then one
+    build, whose keyless-receipt heal marks the records shredded and purges their snapshots and vectors)."""
+    import shlex
+
+    from ..spool import META_SUFFIX, PAYLOAD_SUFFIX, receipted_items, staged_items, sweep_receipt_path
+    home = Path(home)
+    receipts = {str(_read_json(sweep_receipt_path(m)).get("txid") or ""): m for m in receipted_items(home)}
+    staged = {str(_read_json(m).get("sha256") or "") for m in staged_items(home)}
+    steps, lines = staged_of_session(home, title, namespace, rows)
+    unindexed = []
+    for r in rows:
+        key = home / "keys" / f"{r['txid']}.key"
+        meta = receipts.get(r["txid"])
+        if meta is None and str(r["source_hash"] or "") in staged:
+            continue                      # published, not receipted: the tombstone makes the build remove key and payload
+        if meta is not None:
+            payload = meta.with_name(meta.name[: -len(META_SUFFIX)] + PAYLOAD_SUFFIX)
+            if payload.is_file():
+                steps.append(f"shred -u {shlex.quote(str(payload))}")
+        else:
+            unindexed.append(r["txid"])
+        if key.is_file():
+            steps.append(f"shred -u {shlex.quote(str(key))}")
+    out = [f"plaintext captured-session documents removed: {', '.join(gone) if gone else 'none existed'}. {len(rows)} "
+           "encrypted record(s), their keys and their recall snapshots REMAIN: an epoch home refuses the key shred here."]
+    out += lines
+    out.append("to erase the whole session, run: " + " && ".join(steps + ["lbrain epoch build"])
+               + "  (epochs retained from before keep their copy until pruned)")
+    if unindexed:
+        out.append(f"{len(unindexed)} record(s) have no sweep receipt ({', '.join(unindexed)}): undecryptable once the "
+                   "key is gone, but no build purges their recall snapshot")
+    return out
+
+
 def shred_epoch_lines(home: Path, cfg, txid: str, gone: list[str]) -> list[str]:
     """What `lbrain shred` says on an EPOCH home, after unlinking the twin and before refusing the key shred (CSO
     04:02Z ruling): (a) the plaintext document is gone for good while the encrypted record, its key and its recall

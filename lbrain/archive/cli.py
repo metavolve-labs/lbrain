@@ -361,7 +361,8 @@ def recall(query, k, namespace, chars):
 @click.command(name="retrieve")
 @click.option("--txid", required=True, help="Archive transaction id")
 @click.option("--out", type=click.Path(), default=None, help="Write decrypted bytes here (else stdout)")
-def retrieve(txid, out):
+@click.option("--partial", is_flag=True, help="When a chain is broken, still write the part that can be rebuilt")
+def retrieve(txid, out, partial):
     """Deep-recall by txid: fetch the full encrypted record and decrypt it (byte-identical)."""
     passphrase = _resolve_passphrase(confirm=False)
     cfg = Config.load()
@@ -379,7 +380,12 @@ def retrieve(txid, out):
             if not chain_report["complete"]:
                 click.secho(f"  note: chain incomplete — recovered {chain_report['recovered_bytes']} bytes "
                             f"to {chain_report.get('head')}; stopped at {chain_report.get('stopped_at')}: "
-                            f"{chain_report.get('reason')}", fg="yellow")
+                            f"{chain_report.get('reason')}", fg="yellow", err=True)
+                if not partial:
+                    click.secho("✗ not written: this is not the whole session (--partial writes what was rebuilt)",
+                                fg="red", err=True)
+                    store.close()
+                    sys.exit(1)
         else:
             data = arch.retrieve(txid, passphrase)
     except (CryptoError, FileNotFoundError) as e:
@@ -430,7 +436,10 @@ def shred(txid, yes, soft, session_title, shred_namespace):
             rows = _A(cfg, store_ro).astore.session_records(session_title, ns)
         finally:
             store_ro.close()
+        from .captured import staged_of_session
         if not rows:
+            for ln in staged_of_session(Path(CONFIG_DIR), session_title, ns, [])[1]:
+                click.secho(f"  {ln}", fg="yellow")
             click.secho(f"✗ no records for session {session_title!r} in namespace {ns!r}", fg="red")
             sys.exit(1)
         listing = "\n".join(f"    {r['txid']}  {r['kind'] or 'full'}  {r['n_bytes']}B" for r in rows)
@@ -441,23 +450,19 @@ def shred(txid, yes, soft, session_title, shred_namespace):
         ):
             click.echo("  Aborted.")
             return
-        gone_all, gone_by = [], {}
+        gone_all = []
         try:
             from .captured import shred_twin
             for r in rows:
-                g = shred_twin(Path(CONFIG_DIR), cfg, r["txid"])
-                gone_by[r["txid"]] = g
-                gone_all += g
+                gone_all += shred_twin(Path(CONFIG_DIR), cfg, r["txid"])
         except Exception as e:
             click.secho(f"✗ could not remove a captured-session document: {type(e).__name__}: {e}", fg="red")
             sys.exit(1)
         from ..epoch import current_epoch_id
         if current_epoch_id(Path(CONFIG_DIR)) is not None:
-            from .captured import shred_epoch_lines
-            for r in rows:
-                for ln in shred_epoch_lines(Path(CONFIG_DIR), cfg, r["txid"],
-                                             gone_by.get(r["txid"], [])):
-                    click.secho(f"  {ln}", fg="yellow")
+            from .captured import session_shred_epoch_lines
+            for ln in session_shred_epoch_lines(Path(CONFIG_DIR), session_title, ns, rows, gone_all):
+                click.secho(f"  {ln}", fg="yellow")
         else:
             for g in gone_all:
                 click.secho(f"  removed captured-session document {g} (tombstoned; its index rows drop at the next "
@@ -474,6 +479,22 @@ def shred(txid, yes, soft, session_title, shred_namespace):
         return
     if not txid:
         click.secho("✗ give --txid or --session", fg="red"); sys.exit(2)
+    # A link that later captures need is refused HERE, before the prompt, the document removal, the tombstone and any
+    # printed instruction: an epoch home never reaches the check in Archiver.shred.
+    from ..epoch import current_epoch_id as _epoch_id
+    _cfg = Config.load()
+    if Path(_cfg.db_path).exists() or _epoch_id(Path(CONFIG_DIR)) is not None:
+        store_ro = _open(_cfg)
+        try:
+            from .storage import ArchiveStore
+            _a = ArchiveStore(store_ro.db, store_ro.embedding_dim, write=False)
+            why = _a.load_bearing(txid) if _a.has_archive_tables() else ""
+        finally:
+            store_ro.close()
+        if why:
+            click.secho(f"✗ refused: {why}", fg="red")
+            click.secho("  nothing was removed or changed.", fg="red")
+            sys.exit(1)
     if not yes and not click.confirm(
         f"Permanently destroy the key for {txid} [{mode}]? Without a key backup the "
         "record becomes undecryptable.",
