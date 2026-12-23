@@ -775,6 +775,13 @@ class Archiver:
         rows = [r for r in self.astore.session_records(title, namespace)
                 if (r["kind"] or "full") in ("anchor", "delta")]
         whole_hash = _source_hash(payload)
+        # Shorter than what this session is served from (a chain head or a whole capture): an older state that arrived
+        # late, or a rewritten session. Only the served text can tell, so this case alone decrypts. An older state is
+        # kept whole beside it, found by its hash and never served over the newer text.
+        if not rows and self._is_older_state(payload, title, namespace, passphrase):
+            return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
+                                extra_tags=extra_tags, skip_if_exists=True,
+                                force_extractive=force_extractive, kind="full", result_hash=whole_hash)
         if not rows:
             return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
                                 extra_tags=extra_tags, skip_if_exists=True,
@@ -784,10 +791,23 @@ class Archiver:
         if any(r["prev_txid"] == head["txid"] for r in rows):
             head = next(r for r in reversed(rows)
                         if not any(x["prev_txid"] == r["txid"] for x in rows))
+        _by = {r["txid"]: r for r in rows}
+        # A payload this session already holds is never stored again: the head, an earlier link or a whole capture. An
+        # earlier one counts only when its own way back to an anchor is on disk; otherwise storing it again is a repair.
+        held = [head] + [r for r in reversed(self.astore.session_records(title, namespace))
+                         if r["txid"] != head["txid"]]
+        for r in held:
+            if (r["result_hash"] or r["source_hash"]) == whole_hash and self._rebuildable(r, _by):
+                return ArchiveResult(txid=r["txid"], namespace=r["namespace"], title=r["title"], n_bytes=r["n_bytes"],
+                                     snapshot=r["snapshot"], snapshot_chars=len(r["snapshot"]),
+                                     transport=r["transport"], source_hash=whole_hash, skipped=True)
+        if self._is_older_state(payload, title, namespace, passphrase):
+            return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
+                                extra_tags=extra_tags, force_extractive=force_extractive,
+                                kind="full", result_hash=whole_hash)
         # A broken chain heals in full at the next capture: walk the links
         # back from the head checking each payload and key EXISTS (a stat
         # and a key read — no decryption). A lost row, blob or key anchors.
-        _by = {r["txid"]: r for r in rows}
         _cur, _seen, _intact = head, set(), True
         while _cur is not None and _cur["txid"] not in _seen:
             _seen.add(_cur["txid"])
@@ -799,19 +819,12 @@ class Archiver:
             if (_cur["kind"] or "full") == "anchor":
                 break
             _cur = _by.get(_cur["prev_txid"] or "")
-        if not _intact or _cur is None or (_cur["kind"] or "full") != "anchor":
+        # A link is written only under a passphrase that opens the link before it: after a passphrase change the next
+        # capture anchors, or no single passphrase would rebuild the session. This opens the head's key, not its text.
+        if not _intact or _cur is None or (_cur["kind"] or "full") != "anchor" or not self._key_opens(head["txid"], passphrase):
             return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
                                 extra_tags=extra_tags, force_extractive=force_extractive,
                                 kind="anchor", result_hash=whole_hash)
-        # A payload this session already holds is never stored again: the head, an earlier link or a whole capture. An
-        # earlier one counts only when its own way back to an anchor is on disk; otherwise storing it again is a repair.
-        held = [head] + [r for r in reversed(self.astore.session_records(title, namespace))
-                         if r["txid"] != head["txid"]]
-        for r in held:
-            if (r["result_hash"] or r["source_hash"]) == whole_hash and self._rebuildable(r, _by):
-                return ArchiveResult(txid=r["txid"], namespace=r["namespace"], title=r["title"], n_bytes=r["n_bytes"],
-                                     snapshot=r["snapshot"], snapshot_chars=len(r["snapshot"]),
-                                     transport=r["transport"], source_hash=whole_hash, skipped=True)
         prev_len = int(head["total_bytes"] or 0)
         if not prev_len:
             prev_bytes, rep = self.retrieve_chain(head["txid"], passphrase)
@@ -820,15 +833,6 @@ class Archiver:
                 return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
                                     extra_tags=extra_tags, force_extractive=force_extractive,
                                     kind="anchor", result_hash=whole_hash)
-        if len(payload) < prev_len:
-            # Shorter than the head: either an older state that arrived late, or a rewritten session. Only the head's
-            # own text can tell, so this case alone decrypts. An older state is kept whole beside the chain (found by
-            # its hash, never served over the newer text); a rewritten session starts a new chain below.
-            newest, rep = self.retrieve_chain(head["txid"], passphrase)
-            if rep.get("complete") and newest.startswith(payload):
-                return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
-                                    extra_tags=extra_tags, force_extractive=force_extractive,
-                                    kind="full", result_hash=whole_hash)
         if len(payload) < prev_len or _source_hash(payload[:prev_len]) != head["result_hash"]:
             return self.archive(payload, title=title, passphrase=passphrase, namespace=namespace,
                                 extra_tags=extra_tags, force_extractive=force_extractive,
@@ -850,6 +854,30 @@ class Archiver:
                             force_extractive=force_extractive, kind="delta",
                             prev_txid=head["txid"], result_hash=whole_hash,
                             snapshot_source=payload)
+
+    def _is_older_state(self, payload: bytes, title: str, namespace: str, passphrase: str) -> bool:
+        """Is ``payload`` a shorter, exact beginning of the text this session is served from? False when that text
+        cannot be rebuilt: then nothing shows the payload is older, and it is stored as a capture of its own."""
+        from .storage import whole_size
+        now = self.astore.served_record(title, namespace)
+        if now is None or len(payload) >= whole_size(now):
+            return False
+        try:
+            text, rep = self.retrieve_chain(now["txid"], passphrase)
+        except Exception:
+            return False
+        return bool(rep.get("complete")) and len(text) > len(payload) and text.startswith(payload)
+
+    def _key_opens(self, txid: str, passphrase: str) -> bool:
+        for keys, _ in self._link_places():
+            env = keys.get(txid)
+            if env is not None:
+                try:
+                    crypto._unwrap_dek(env, passphrase)
+                    return True
+                except Exception:
+                    return False
+        return False
 
     def _rebuildable(self, row, by_txid: dict) -> bool:
         """Is every file this record needs on disk: its own, and for a delta every link back to its anchor?"""
@@ -928,7 +956,8 @@ class Archiver:
                 applied.append(r["txid"]); stopped_at, reason = None, ""
             else:
                 if head is None or r["prev_txid"] != head["txid"]:
-                    stopped_at, reason = r["txid"], "delta has no complete predecessor in hand"
+                    if stopped_at is None:      # name the first link that failed, not the ones it took with it
+                        stopped_at, reason = r["txid"], "delta has no complete predecessor in hand"
                     continue
                 try:
                     delta = self.retrieve(r["txid"], passphrase)

@@ -230,7 +230,9 @@ def served_archives(db_path: Path, *, immutable: bool = False) -> list[dict]:
         if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
             return []
         skip = ArchiveStore.superseded_ids(SimpleNamespace(db=con))
-        rows = con.execute("SELECT archive_id, txid, title, snapshot, tags, namespace, n_bytes, created "
+        cols = {r[1] for r in con.execute("PRAGMA table_info(archives)")}
+        whole = "CASE WHEN total_bytes > 0 THEN total_bytes ELSE n_bytes END" if "total_bytes" in cols else "n_bytes"
+        rows = con.execute(f"SELECT archive_id, txid, title, snapshot, tags, namespace, n_bytes, {whole} AS whole_bytes, created "
                            "FROM archives WHERE shredded = 0").fetchall()
         return [dict(r) for r in rows if r["archive_id"] not in skip]
     finally:
@@ -593,9 +595,9 @@ def write_captured_docs(home: Path, cfg, db_path: Path, *, plan: list[dict] | No
             rep["excluded"] += 1
             continue
         fname = doc_name(sid, a["title"], a["txid"])
-        if fname in chosen and chosen[fname][0] >= int(a["n_bytes"] or 0):
+        if fname in chosen and chosen[fname][0] >= int(a["whole_bytes"] or 0):
             continue
-        chosen[fname] = (int(a["n_bytes"] or 0), a, meta, sid, source_path)
+        chosen[fname] = (int(a["whole_bytes"] or 0), a, meta, sid, source_path)
     for fname, (_, a, meta, sid, source_path) in sorted(chosen.items()):
         p = root / fname
         if p.is_file() and _doc_txid(p) == a["txid"]:

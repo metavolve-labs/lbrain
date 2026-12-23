@@ -154,10 +154,18 @@ def test_chain_head_supersedes_legacy_rows_for_serving(tmp_path, monkeypatch):
     # finding 5: one served record per session, the chain head
     arc, store = _arc(tmp_path, monkeypatch)
     arc.archive(_lines(0, 90), title=TITLE, passphrase=PASS, force_extractive=True)
-    _grow(arc, 30)
-    rows = arc.astore.session_records(TITLE, "private")
-    served = [r for r in rows if r["archive_id"] not in arc.astore.superseded_ids()]
-    assert len(served) == 1 and served[0]["txid"] == rows[-1]["txid"]
+
+    def served():
+        rows = arc.astore.session_records(TITLE, "private")
+        got = [r for r in rows if r["archive_id"] not in arc.astore.superseded_ids()]
+        assert len(got) == 1
+        return got[0]["txid"], rows[-1]["txid"], rows[-1]["kind"]
+
+    for payload in (_lines(500, 10),                          # rewritten and shorter: the older, larger whole gives way
+                    _lines(500, 20)):                         # and the chain goes on
+        arc.archive_capture(payload, title=TITLE, passphrase=PASS, force_extractive=True)
+        now, last, kind = served()
+        assert now == last and kind in ("anchor", "delta")
     store.close()
 
 

@@ -66,6 +66,32 @@ def _served_chain(links: list) -> list:
     return max(paths, key=lambda p: (p[-1]["created"], p[-1]["archive_id"], p[0]["created"], p[0]["archive_id"]))
 
 
+def whole_size(row) -> int:
+    """Bytes of the whole session a record stands for (a delta's ``n_bytes`` is only its own fragment)."""
+    return int(row["total_bytes"] or row["n_bytes"] or 0)
+
+
+def _serving_order(rows: list) -> list:
+    """One session's records, the one to serve first and then what stands in for it when it has no vectors.
+
+    Whole captures alone: the largest first, since a transcript only grows. With a chain: its head, then the links
+    behind it. A whole capture goes before the chain only when it was written AFTER the chain head and is LARGER than
+    the session that head rebuilds to (an engine without chains wrote it, or it was archived by hand); a chain that
+    later grows past it is served again. Every other whole capture stands behind the chain."""
+    def by_size(r):
+        return whole_size(r), r["created"], r["archive_id"]
+
+    whole = sorted((r for r in rows if (r["kind"] or "full") not in CHAIN_KINDS), key=by_size, reverse=True)
+    links = [r for r in rows if (r["kind"] or "full") in CHAIN_KINDS]
+    if not links:
+        return whole
+    path = _served_chain(links); head = path[0]
+    newer = [r for r in whole if whole_size(r) > whole_size(head)
+             and (r["created"], r["archive_id"]) > (head["created"], head["archive_id"])]
+    first = {r["archive_id"] for r in newer}
+    return newer + path + [r for r in whole if r["archive_id"] not in first]
+
+
 class ArchiveStore:
     """Tier-2 archive tables + queries over a shared sqlite connection."""
 
@@ -216,8 +242,8 @@ class ArchiveStore:
 
         Chain records (kind anchor/delta) are not ordered by size, because a delta is small by design. A session that
         has a chain is served by its chain HEAD: the last link of the chain whose anchor is newest. Every other row of
-        that session (older anchors, links behind the head, whole captures from before the chain) is superseded FOR
-        SERVING ONLY; chain retrieval still walks them by txid. The vector route applies the same guard as above: when
+        that session (older anchors, links behind the head, whole captures) is superseded FOR SERVING ONLY; chain
+        retrieval still walks them by txid. The one exception, a newer and larger whole capture, is in _serving_order. The vector route applies the same guard as above: when
         the head has no vectors, the newest indexed link behind it is served, else the largest indexed whole capture."""
         if route not in ("record", "vector"):
             raise ValueError(f"superseded_ids: route is 'record' or 'vector', not {route!r}")
@@ -229,6 +255,7 @@ class ArchiveStore:
         # A published index written before chains existed is read as it is: it has no kind or prev_txid to select.
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(archives)")}
         chain_cols = "kind, prev_txid" if {"kind", "prev_txid"} <= cols else "'full' AS kind, '' AS prev_txid"
+        chain_cols += ", total_bytes" if "total_bytes" in cols else ", 0 AS total_bytes"
         rows = self.db.execute(
             f"SELECT archive_id, txid, title, namespace, n_bytes, created, embedded, {chain_cols} FROM archives "
             "WHERE shredded = 0 AND title != ''"
@@ -238,27 +265,15 @@ class ArchiveStore:
         def indexed(r) -> bool:
             return bool(r["embedded"]) or r["archive_id"] in chunked
 
-        best: dict[tuple[str, str], tuple[int, float, int]] = {}
-        best_indexed: dict[tuple[str, str], tuple[int, float, int]] = {}
-        links: dict[tuple[str, str], list] = {}
+        sessions: dict[tuple[str, str], list] = {}
         for r in rows:
-            key = (r["title"], r["namespace"])
-            if r["kind"] in CHAIN_KINDS:
-                links.setdefault(key, []).append(r)
-                continue
-            cand = (r["n_bytes"], r["created"], r["archive_id"])
-            if key not in best or cand > best[key]:
-                best[key] = cand
-            if route == "vector" and indexed(r):
-                if key not in best_indexed or cand > best_indexed[key]:
-                    best_indexed[key] = cand
-        record = {key: cand[2] for key, cand in best.items()}
-        vector = {key: cand[2] for key, cand in best_indexed.items()}
-        for key, chain in links.items():
-            path = _served_chain(chain)
-            record[key] = path[0]["archive_id"]
+            sessions.setdefault((r["title"], r["namespace"]), []).append(r)
+        record, vector = {}, {}
+        for key, group in sessions.items():
+            order = _serving_order(group)
+            record[key] = order[0]["archive_id"]
             if route == "vector":
-                near = next((r["archive_id"] for r in path if indexed(r)), None)
+                near = next((r["archive_id"] for r in order if indexed(r)), None)
                 if near is not None:
                     vector[key] = near
         keep, behind = set(), {}
@@ -377,6 +392,11 @@ class ArchiveStore:
         return [_with_chain_fields(r) for r in self.db.execute(
             "SELECT * FROM archives WHERE title = ? AND namespace = ? AND shredded = 0 "
             "ORDER BY created, archive_id", (title, namespace))]
+
+    def served_record(self, title: str, namespace: str) -> dict | None:
+        """The record this session is served from (the record route of ``superseded_ids``), or None."""
+        rows = ArchiveStore.session_records(self, title, namespace)
+        return _serving_order(rows)[0] if rows else None
 
     def load_bearing(self, txid: str) -> str:
         """Why this record must not be shredded alone ("" when it may be): a later link of its session needs it."""

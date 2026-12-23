@@ -236,10 +236,12 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
     pending = {"completed": 0, "failed": 0, "pending": 0}
     try:
         archiver = Archiver(cfg, store, embedder, transport=transport)
-        res = archiver.archive_capture(
+        # A remote record is permanent and must stand alone: it is always the whole session, never a link of a chain
+        # whose other links are only on this machine.
+        res = (archiver.archive if remote else archiver.archive_capture)(
             payload, title=label, passphrase=passphrase, namespace=namespace,
             extra_tags={"LBrain-SessionId": session_id} if session_id else None,
-            force_extractive=not llm_snapshot,
+            force_extractive=not llm_snapshot, **({"skip_if_exists": True} if remote else {}),
         )
         # This home has no epochs, so no build ever reindexes it: every capture (an "already captured" one too) writes
         # the vectors of a few records an earlier, cut-off capture left without any. Never fatal to the capture.
@@ -649,12 +651,13 @@ def archives_cmd(namespace, verify):
 @click.command(name="archive-prune-report")
 @click.option("--namespace", default=None, help="Restrict to a silo")
 def archive_prune_report(namespace):
-    """DRY RUN ONLY: what a prune WOULD delete, by bytes. Deletes nothing.
+    """A SIZE report: how many bytes older captures hold. It deletes nothing, and it is NOT permission to delete.
 
     A record is listed only when a newer anchor of its session round-trips
     (decrypts to its recorded whole hash): legacy whole captures superseded
-    by a chain, and chain links behind a newer verified anchor. No record
-    in any brain archive is deleted by this command."""
+    by a chain, and chain links behind a newer verified anchor. After a
+    session was REWRITTEN, its older chain may hold text that is nowhere
+    else, and it is listed too."""
     from .archiver import Archiver as _Arch
     passphrase = archive_passphrase()
     cfg = Config.load()
@@ -701,8 +704,9 @@ def archive_prune_report(namespace):
             elif anchors:
                 kept_anchor_unverified += len(lst)
         total = sum(int(r["n_bytes"] or 0) for r in deletable)
-        click.secho("Archive prune report (dry run — nothing deleted)", fg="cyan")
-        click.echo(f"  would delete: {len(deletable)} record(s), {total} payload bytes")
+        click.secho("Archive size report (nothing deleted; NOT permission to delete)", fg="cyan")
+        click.echo("  a listed record may hold text that exists nowhere else (an older version of a rewritten session)")
+        click.echo(f"  held by older captures: {len(deletable)} record(s), {total} payload bytes")
         for r in deletable:
             click.echo(f"    {r['txid']}  {r['title']}  {r['kind']}  {r['n_bytes']}B")
         if kept_anchor_unverified:

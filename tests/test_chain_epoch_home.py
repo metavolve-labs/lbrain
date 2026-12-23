@@ -276,3 +276,115 @@ def test_retrieve_of_a_broken_chain_fails_unless_a_part_is_asked_for(tmp_path, m
     assert rc == 1 and not out.exists()
     rc, _ = _run(shim, home, "retrieve", "--txid", last, "--out", str(out), "--partial")
     assert rc == 0 and out.read_bytes() == _base()
+
+
+# ---- what a session is served from when whole captures and a chain are mixed ------------------------------------
+
+def _mix(tmp_path, monkeypatch, steps):
+    """Run (kind, turns) steps on a home without builds: "c" a capture, "w" a whole archive as an older engine writes."""
+    from test_archive import PASS
+    from test_archive_chain import TITLE, _arc, _lines
+    arc, store = _arc(tmp_path, monkeypatch)
+    for k, n in steps:
+        if k == "c":
+            arc.archive_capture(_lines(0, n), title=TITLE, passphrase=PASS, force_extractive=True)
+        else:
+            arc.archive(_lines(0, n), title=TITLE, passphrase=PASS, force_extractive=True)
+    rows = arc.astore.session_records(TITLE, "private")
+    out = {}
+    for route in ("record", "vector"):
+        sup = arc.astore.superseded_ids(route)
+        out[route] = [r["total_bytes"] for r in rows if r["archive_id"] not in sup]
+    assert out["record"] == out["vector"]
+    assert arc.astore.served_record(TITLE, "private")["total_bytes"] == out["record"][0]
+    store.close()
+    return out["record"], [r["kind"] for r in rows], lambda n: len(_lines(0, n))
+
+
+@pytest.mark.parametrize("steps,serves,kinds", [
+    ([("c", 20), ("w", 60)], 60, ["anchor", "full"]),                              # a newer, larger whole
+    ([("c", 20), ("c", 40), ("w", 30)], 40, ["anchor", "delta", "full"]),          # a late, smaller whole
+    ([("w", 60), ("c", 20)], 60, ["full", "full"]),                                # the upgrade: a late first capture
+    ([("w", 60), ("c", 70)], 70, ["full", "anchor"]),                              # the upgrade: an ordinary one
+    ([("c", 20), ("w", 40), ("c", 60)], 60, ["anchor", "full", "delta"]),          # the chain goes past the whole
+    ([("c", 20), ("w", 60), ("c", 40)], 60, ["anchor", "full", "full"]),           # late: past the head, not the whole
+])
+def test_the_newest_text_is_served_when_whole_captures_and_a_chain_are_mixed(tmp_path, monkeypatch, steps, serves, kinds):
+    got, have, size = _mix(tmp_path, monkeypatch, steps)
+    assert got == [size(serves)] and have == kinds
+
+
+def test_a_passphrase_change_starts_a_new_chain_that_the_new_passphrase_rebuilds(tmp_path, monkeypatch):
+    from test_archive import PASS
+    from test_archive_chain import TITLE, _arc, _lines
+    arc, store = _arc(tmp_path, monkeypatch)
+    arc.archive_capture(_lines(0, 20), title=TITLE, passphrase=PASS, force_extractive=True)
+    for n in (40, 60):
+        res = arc.archive_capture(_lines(0, n), title=TITLE, passphrase="another-pass", force_extractive=True)
+    assert [r["kind"] for r in arc.astore.session_records(TITLE, "private")] == ["anchor", "anchor", "delta"]
+    data, rep = arc.retrieve_chain(res.txid, "another-pass")
+    assert rep["complete"] and data == _lines(0, 60)
+    store.close()
+
+
+def test_a_remote_capture_after_a_local_one_uploads_the_whole_session(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from lbrain.archive import archiver as am
+    from lbrain.archive import cli as ac
+    from test_archive import PASS, _cfg
+    cfg, _ = _cfg(tmp_path, monkeypatch)
+    sent = []
+
+    class Remote(am.LocalTransport):
+        name = "arweave"
+
+        def put(self, data, tags):
+            sent.append(tags)
+            return super().put(data, tags)
+
+    monkeypatch.setattr(ac, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(ac.Config, "load", classmethod(lambda cls: cfg))
+    monkeypatch.setattr(ac, "archive_passphrase", lambda: PASS)
+    monkeypatch.setattr(am, "make_transport", lambda c: Remote(tmp_path / "remote"))
+    from lbrain.store import Store
+    monkeypatch.setattr(ac, "_open", lambda c, write=False: Store(tmp_path / "brain.db", embedding_dim=c.embedding_dim))
+    f = tmp_path / "s.jsonl"
+    whole = _base()
+    for data, extra in ((whole, []), (whole + _part(1), []), (whole + _part(1) + _part(2), ["--remote"])):
+        f.write_bytes(data)
+        r = CliRunner().invoke(ac.capture, ["--from-file", str(f), "--session-id", "s", "--namespace", "private", *extra])
+        assert r.exit_code == 0, r.output
+    assert [t["LBrain-Kind"] for t in sent] == ["full"] and "LBrain-Prev-Txid" not in sent[0]
+    store = Store(tmp_path / "brain.db", embedding_dim=cfg.embedding_dim)
+    rows = am.ArchiveStore(store.db, cfg.embedding_dim).session_records("s", "private") if hasattr(am, "ArchiveStore") else None
+    if rows is None:
+        from lbrain.archive.storage import ArchiveStore
+        rows = ArchiveStore(store.db, cfg.embedding_dim).session_records("s", "private")
+    assert [r["kind"] for r in rows] == ["anchor", "delta", "full"] and rows[-1]["n_bytes"] == len(f.read_bytes())
+    store.close()
+
+
+def test_a_broken_chain_names_the_link_that_is_missing(tmp_path, monkeypatch):
+    from test_archive import PASS
+    from test_archive_chain import TITLE, _arc, _grow
+    arc, store = _arc(tmp_path, monkeypatch); _grow(arc, 40)
+    rows = arc.astore.session_records(TITLE, "private")
+    (arc.transport.archive_dir / f"{rows[1]['txid']}.bin").unlink()
+    assert arc.retrieve_chain(rows[-1]["txid"], PASS)[1]["stopped_at"] == rows[1]["txid"]
+    store.close()
+
+
+def test_the_upgrade_of_an_epoch_home_keeps_serving_its_whole_capture_over_a_late_one(tmp_path, monkeypatch):
+    home, srcs = _home(tmp_path, monkeypatch); shim = _shim(tmp_path)
+    old = tmp_path / "older-engine"
+    old.write_text(shim.read_text().replace("from lbrain.cli import main;",
+                   "import lbrain.archive.archiver as a; A=a.Archiver; "
+                   "A.archive_capture=lambda self, p, **k: A.archive(self, p, skip_if_exists=True, **k); "
+                   "from lbrain.cli import main;"))
+    old.chmod(0o755)
+    whole = _base() + _part(1)
+    _stage(home, whole); _build(home, srcs, old)
+    _stage(home, _base()); rep = _build(home, srcs, shim)
+    assert [r["kind"] for r in _rows(home, rep["epoch_id"])] == ["full", "full"]
+    assert _served(home, rep["epoch_id"]) == [len(whole)] and _payloads(home) == []
