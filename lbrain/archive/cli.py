@@ -19,7 +19,7 @@ import click
 from ..config import CONFIG_DIR, Config
 from ..embed import make_embedder
 from ..store import Store
-from .archiver import Archiver, LocalTransport, verify_on_chain
+from .archiver import Archiver, LocalTransport, _source_hash, verify_on_chain
 from .config import archive_passphrase, set_archive_passphrase
 from .crypto import CryptoError
 from .storage import ArchiveStore
@@ -157,7 +157,9 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
 
     Built for a SessionEnd/PreCompact hook: archives to the offline LOCAL store (free,
     no AR) and skips if this exact content is already captured, so it's safe to fire on
-    every session end. Use --remote to push to Arweave deliberately. The passphrase is
+    every session end. Use --remote to push the whole session to Arweave deliberately: it
+    uploads even when this machine already holds the session, skips only when a remote copy
+    exists, and refuses (exit 2) when no remote is configured. The passphrase is
     resolved non-interactively (env / GCP ref); if unavailable it exits 3 without prompting.
     """
     payload = Path(from_file).read_bytes()
@@ -236,12 +238,21 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
     pending = {"completed": 0, "failed": 0, "pending": 0}
     try:
         archiver = Archiver(cfg, store, embedder, transport=transport)
+        if remote and archiver.transport.name == LocalTransport.name:
+            click.echo("✗ --remote: no remote transport is configured, so no permanent copy can be made; nothing was captured", err=True)
+            sys.exit(2)
+        # Only a copy already on the remote makes --remote a skip; one held on this machine alone does not.
+        there = archiver.astore.remote_copy(_source_hash(payload)) if remote else None
+        if there is not None:
+            click.echo(f"· already on {there['transport']}: {label} ({there['txid'][:16]}…)")
+            click.echo(f"LBRAIN-TXID {there['txid']}")
+            return
         # A remote record is permanent and must stand alone: it is always the whole session, never a link of a chain
         # whose other links are only on this machine.
         res = (archiver.archive if remote else archiver.archive_capture)(
             payload, title=label, passphrase=passphrase, namespace=namespace,
             extra_tags={"LBrain-SessionId": session_id} if session_id else None,
-            force_extractive=not llm_snapshot, **({"skip_if_exists": True} if remote else {}),
+            force_extractive=not llm_snapshot,
         )
         # This home has no epochs, so no build ever reindexes it: every capture (an "already captured" one too) writes
         # the vectors of a few records an earlier, cut-off capture left without any. Never fatal to the capture.
@@ -263,14 +274,9 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
     elif pending["failed"] or (pending["pending"] and not pending["completed"] and not quiet):
         click.echo(f"! {pending['pending']} stored capture(s) still have no vectors and are not found by `lbrain recall` "
                    f"({pending['failed']} attempt(s) failed now); the next `lbrain capture` tries again", err=True)
-    if res.skipped and remote and res.transport == LocalTransport.name:
-        # --remote asked for a permanent copy, and the skip means none was made: that is not a success.
-        click.echo(f"✗ NOT uploaded: this exact session is already captured on this machine only ({res.txid[:16]}…), so no "
-                   "permanent copy was made", err=True)
-        raise SystemExit(1)
     if res.skipped:
         click.echo(f"· already captured: {label} ({res.txid[:16]}…)")
-        click.echo(f"LBRAIN-TXID {res.txid}")   # machine line, own line, last: the only thing the epoch sweep parses (CSO P-A/X7)
+        click.echo(f"LBRAIN-TXID {res.txid}")   # machine line, own line, last: the only thing the epoch sweep parses
         return
     if getattr(res, "degraded", ""):
         # said even under --quiet: a capture that is stored but not fully vector-searchable is not the same as a capture
@@ -283,7 +289,7 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
         click.secho(f"✓ Captured '{res.title}' → {res.transport}", fg="green")
         click.echo(f"  txid {res.txid}  ·  {res.n_bytes} bytes  ·  snapshot {res.snapshot_chars} chars indexed")
         click.echo(f"  recall: lbrain recall \"<query>\"   ·   full: lbrain retrieve --txid {res.txid}")
-    click.echo(f"LBRAIN-TXID {res.txid}")   # machine line, own line, last (CSO P-A/X7)
+    click.echo(f"LBRAIN-TXID {res.txid}")   # machine line, own line, last
 
 
 @click.command(name="recall-session")
