@@ -263,6 +263,11 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
     elif pending["failed"] or (pending["pending"] and not pending["completed"] and not quiet):
         click.echo(f"! {pending['pending']} stored capture(s) still have no vectors and are not found by `lbrain recall` "
                    f"({pending['failed']} attempt(s) failed now); the next `lbrain capture` tries again", err=True)
+    if res.skipped and remote and res.transport == LocalTransport.name:
+        # --remote asked for a permanent copy, and the skip means none was made: that is not a success.
+        click.echo(f"✗ NOT uploaded: this exact session is already captured on this machine only ({res.txid[:16]}…), so no "
+                   "permanent copy was made", err=True)
+        raise SystemExit(1)
     if res.skipped:
         click.echo(f"· already captured: {label} ({res.txid[:16]}…)")
         click.echo(f"LBRAIN-TXID {res.txid}")   # machine line, own line, last: the only thing the epoch sweep parses (CSO P-A/X7)

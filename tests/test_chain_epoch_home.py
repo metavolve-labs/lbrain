@@ -356,6 +356,16 @@ def test_a_remote_capture_after_a_local_one_uploads_the_whole_session(tmp_path, 
         r = CliRunner().invoke(ac.capture, ["--from-file", str(f), "--session-id", "s", "--namespace", "private", *extra])
         assert r.exit_code == 0, r.output
     assert [t["LBrain-Kind"] for t in sent] == ["full"] and "LBrain-Prev-Txid" not in sent[0]
+    # The same bytes again: they are on the remote already, which is a plain skip.
+    r = CliRunner().invoke(ac.capture, ["--from-file", str(f), "--session-id", "s", "--namespace", "private", "--remote"])
+    assert r.exit_code == 0 and "already captured" in r.output and len(sent) == 1
+    # Bytes held only on this machine: nothing is uploaded, and the command says so and fails.
+    g = tmp_path / "t.jsonl"
+    g.write_bytes(_base() + _part(7))
+    args = ["--from-file", str(g), "--session-id", "t", "--namespace", "private"]
+    assert CliRunner().invoke(ac.capture, args).exit_code == 0
+    r = CliRunner().invoke(ac.capture, [*args, "--remote"])
+    assert r.exit_code == 1 and "NOT uploaded" in r.output and len(sent) == 1
     store = Store(tmp_path / "brain.db", embedding_dim=cfg.embedding_dim)
     rows = am.ArchiveStore(store.db, cfg.embedding_dim).session_records("s", "private") if hasattr(am, "ArchiveStore") else None
     if rows is None:
