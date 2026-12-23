@@ -1,5 +1,4 @@
-"""Anchor-and-delta chains against the REAL archive code (adoption candidate,
-2026-12-10, Medic seat on Muse). Synthetic sessions only. The five failure
+"""Anchor-and-delta chains against the real archive code. Synthetic sessions only. The five failure
 cases from the design, each through Archiver.archive_capture /
 retrieve_chain — real crypto.encrypt, real keystore, local transport."""
 import hashlib
@@ -121,10 +120,10 @@ def test_legacy_full_capture_still_reads_and_is_not_a_chain(tmp_path, monkeypatc
     store.close()
 
 
-# ---- item 0 findings (CTO 2026-12-10T10:40Z), each proven then fixed -------
+# ---- cost, serving, shredding and older indexes -----------------------------
 
 def test_capture_never_decrypts_its_predecessor(tmp_path, monkeypatch):
-    # finding 2: capture hashes the prefix; recovery decrypts, capture must not
+    # capture hashes the prefix; recovery decrypts, capture must not
     arc, store = _arc(tmp_path, monkeypatch)
     _grow(arc, 30)
     def boom(*a, **k):
@@ -138,7 +137,7 @@ def test_capture_never_decrypts_its_predecessor(tmp_path, monkeypatch):
 
 
 def test_chain_retrieval_never_touches_legacy_wholes(tmp_path, monkeypatch):
-    # finding 1: legacy rows beside a chain are not walked or decrypted
+    # legacy rows beside a chain are not walked or decrypted
     arc, store = _arc(tmp_path, monkeypatch)
     legacy = arc.archive(_lines(0, 90), title=TITLE, passphrase=PASS, force_extractive=True)
     blob = arc.transport.archive_dir / f"{legacy.txid}.bin"
@@ -151,7 +150,7 @@ def test_chain_retrieval_never_touches_legacy_wholes(tmp_path, monkeypatch):
 
 
 def test_chain_head_supersedes_legacy_rows_for_serving(tmp_path, monkeypatch):
-    # finding 5: one served record per session, the chain head
+    # one served record per session, the chain head
     arc, store = _arc(tmp_path, monkeypatch)
     arc.archive(_lines(0, 90), title=TITLE, passphrase=PASS, force_extractive=True)
 
@@ -170,7 +169,7 @@ def test_chain_head_supersedes_legacy_rows_for_serving(tmp_path, monkeypatch):
 
 
 def test_shredding_a_load_bearing_link_is_refused(tmp_path, monkeypatch):
-    # finding 6: shred means the whole chain or from the head backwards
+    # shred means the whole chain or from the head backwards
     import pytest
     from lbrain.archive import crypto
     arc, store = _arc(tmp_path, monkeypatch)
@@ -183,7 +182,7 @@ def test_shredding_a_load_bearing_link_is_refused(tmp_path, monkeypatch):
 
 
 def test_captured_chain_with_a_missing_key_is_none_not_a_prefix(tmp_path, monkeypatch):
-    # finding 4: no degraded prefix presented as the session
+    # no degraded prefix presented as the session
     from lbrain.archive.captured import full_text
     arc, store = _arc(tmp_path, monkeypatch)
     whole = _grow(arc, 30)
@@ -195,7 +194,7 @@ def test_captured_chain_with_a_missing_key_is_none_not_a_prefix(tmp_path, monkey
 
 
 def test_an_old_engine_still_opens_a_migrated_table(tmp_path, monkeypatch):
-    # finding 7 (second half): the baseline INSERT/SELECT run on a new table
+    # the older engine's INSERT/SELECT run on a new table
     import sqlite3
     arc, store = _arc(tmp_path, monkeypatch)
     _grow(arc, 20)
@@ -214,7 +213,7 @@ def test_an_old_engine_still_opens_a_migrated_table(tmp_path, monkeypatch):
     db.close()
 
 
-# ---- CSO probes of 2026-12-10T10:59Z, turned into passing tests -------------
+# ---- damaged, repeated and refused cases ------------------------------------
 
 def test_session_shred_erases_every_link(tmp_path, monkeypatch):
     arc, store = _arc(tmp_path, monkeypatch)
@@ -269,7 +268,7 @@ def test_delta_payload_opens_with_the_mixed_fleet_header(tmp_path, monkeypatch):
 
 
 def test_session_shred_via_cli_removes_the_captured_document(tmp_path, monkeypatch):
-    # CSO round 2: --session must take the plaintext twin in the same call
+    # --session must take the plaintext twin in the same call
     import json
     from click.testing import CliRunner
     from lbrain.archive import cli as archive_cli

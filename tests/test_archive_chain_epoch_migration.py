@@ -1,9 +1,6 @@
-"""Finding 7, first half (Sostra on Muse, 2026-12-10): a real epoch build on a
-throwaway epoch-managed home whose brain was written by the OLD engine.
-The build (patched engine) must migrate its staging candidate; the published
-epoch must then open under the UNPATCHED engine. Baseline = lbrain 7a925a9
-exported beside this file (base7/). Run from the adoption src tree so its
-tests/_coldembed.py and harness imports resolve."""
+"""Moving a home to capture chains and back. The last release without chains writes an archive; a real epoch build by this
+tree migrates it; that older release must still open, read and write the published index. A person who rolls back
+depends on it. The older engine is exported from its release tag into the test's own folder."""
 import json
 import pathlib
 import os
@@ -12,12 +9,29 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from lbrain import epoch, epoch_build
 
 sys.path.insert(0, str(Path(__file__).parent))
-import os as _os
-BASE7 = Path(_os.environ.get("LBRAIN_BASELINE7", "/root/medic-workspace/muse-trial-night/finding7/base7"))
+BASELINE_TAG = "v0.1.14"   # the last release whose archives table has no chain columns
 ADOPTION = str(pathlib.Path(__file__).resolve().parents[1])
+
+
+@pytest.fixture
+def baseline(tmp_path):
+    """The older engine's package, exported from its tag. Without the tag a shallow clone skips; CI must fail, because
+    this is the only test of a roll-back and a skip there would look green."""
+    out = tmp_path / "baseline"
+    out.mkdir()
+    tar = subprocess.run(["git", "-C", ADOPTION, "archive", BASELINE_TAG, "lbrain"], capture_output=True)
+    if tar.returncode != 0:
+        why = f"cannot export {BASELINE_TAG}: {tar.stderr.decode(errors='replace').strip()[-300:]}"
+        if os.environ.get("CI"):
+            pytest.fail(why + " (the CI checkout needs the full history: fetch-depth: 0)")
+        pytest.skip(why + " (run `git fetch --tags`)")
+    subprocess.run(["tar", "-x", "-C", str(out)], input=tar.stdout, check=True)
+    return out
 
 
 def _run(pythonpath, code, env_extra=None):
@@ -29,14 +43,14 @@ def _run(pythonpath, code, env_extra=None):
     return p.stdout
 
 
-def test_epoch_build_migrates_staging_and_old_engine_opens_the_publish(tmp_path, monkeypatch):
+def test_epoch_build_migrates_staging_and_old_engine_opens_the_publish(tmp_path, monkeypatch, baseline):
     from test_epoch_build import _mk_home, _cfg, _seed_legacy
     home, srcs = _mk_home(tmp_path)
     _seed_legacy(home)
     root_db = home / "brain.db"
 
     # 1) the OLD engine writes the legacy archive (no chain columns exist)
-    out = _run(BASE7, f"""
+    out = _run(baseline, f"""
 import sqlite3, sqlite_vec
 from lbrain.archive.storage import ArchiveStore
 con = sqlite3.connect({str(root_db)!r}); con.row_factory = sqlite3.Row
@@ -76,7 +90,7 @@ print([r[1] for r in con.execute("PRAGMA table_info(archives)")])
 
     # 4) the UNPATCHED engine opens the published epoch and reads/writes the
     #    old way (its INSERT names only the old columns; defaults carry rest)
-    out = _run(BASE7, f"""
+    out = _run(baseline, f"""
 import sqlite3, sqlite_vec
 from lbrain.archive.storage import ArchiveStore
 con = sqlite3.connect({str(published)!r}); con.row_factory = sqlite3.Row
@@ -93,7 +107,7 @@ print("old engine ok")
 
 
 def test_session_shred_on_an_epoch_home_takes_the_twin(tmp_path, monkeypatch):
-    """CSO round-2 gap: the new --session test on an epoch-managed home."""
+    """`shred --session` on a home with epoch builds also removes the plaintext copy under captures/."""
     import json as _json
     from click.testing import CliRunner
     from lbrain.archive import cli as archive_cli
