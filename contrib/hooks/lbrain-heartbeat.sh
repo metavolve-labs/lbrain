@@ -297,7 +297,17 @@ refresh_index() {  # import any lair/memory edits + embed a SMALL stale backlog
       local brc=0 bt0; bt0=$(date +%s)
       # --kill-after: the whole process group is KILLed 30 s after TERM, so no capture child of a killed build is
       # still writing when its staging is swept below. timeout then returns 137, not 124, when the KILL was needed.
-      nice -n 19 ionice -c 3 timeout --kill-after=30 "${LBRAIN_BUILD_TIMEOUT:-1800}" "$LB" epoch build >>"$LOG" 2>&1 || brc=$?
+      # The build's peak resident memory goes on the "build ok" line, so a home nearing its memory ceiling is seen before
+      # it is killed. GNU time passes the exit code through (124 and 137 included); without it the build runs as before.
+      local peakf="" peak="" timer=()
+      if /usr/bin/time -q -f %M true >/dev/null 2>&1 && peakf=$(mktemp 2>/dev/null); then
+        timer=(/usr/bin/time -q -f %M -o "$peakf")
+      fi
+      nice -n 19 ionice -c 3 "${timer[@]}" timeout --kill-after=30 "${LBRAIN_BUILD_TIMEOUT:-1800}" "$LB" epoch build >>"$LOG" 2>&1 || brc=$?
+      if [ -n "$peakf" ]; then
+        peak=$(tail -n 1 "$peakf" 2>/dev/null); rm -f "$peakf"
+        case "$peak" in ''|*[!0-9]*) peak="";; *) peak=" peak=$((peak / 1024))MB";; esac
+      fi
       # A build that fails or is killed must say so (2026-11-23: nine hourly builds of one home were killed at the
       # timeout, nothing was logged, the unit reported success and the brain went 11 h stale).
       if [ "$brc" -eq 124 ] || [ "$brc" -eq 137 ]; then
@@ -321,7 +331,7 @@ refresh_index() {  # import any lair/memory edits + embed a SMALL stale backlog
             || printf '[%s] epoch home: REFUSAL seen but %s could not be written — the next beat WILL retry\n' "$(date -Is)" "$refused" >>"$LOG" 2>&1
         fi
       else
-        printf '[%s] epoch home: build ok in %ss\n' "$(date -Is)" "$(( $(date +%s) - bt0 ))" >>"$LOG" 2>&1
+        printf '[%s] epoch home: build ok in %ss%s\n' "$(date -Is)" "$(( $(date +%s) - bt0 ))" "$peak" >>"$LOG" 2>&1
       fi
       flock -u 9
     else
