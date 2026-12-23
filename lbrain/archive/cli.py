@@ -236,10 +236,12 @@ def capture(from_file, session_id, title, namespace, remote, llm_snapshot, quiet
     pending = {"completed": 0, "failed": 0, "pending": 0}
     try:
         archiver = Archiver(cfg, store, embedder, transport=transport)
-        res = archiver.archive(
+        # A remote record is permanent and must stand alone: it is always the whole session, never a link of a chain
+        # whose other links are only on this machine.
+        res = (archiver.archive if remote else archiver.archive_capture)(
             payload, title=label, passphrase=passphrase, namespace=namespace,
             extra_tags={"LBrain-SessionId": session_id} if session_id else None,
-            skip_if_exists=True, force_extractive=not llm_snapshot,
+            force_extractive=not llm_snapshot, **({"skip_if_exists": True} if remote else {}),
         )
         # This home has no epochs, so no build ever reindexes it: every capture (an "already captured" one too) writes
         # the vectors of a few records an earlier, cut-off capture left without any. Never fatal to the capture.
@@ -361,13 +363,33 @@ def recall(query, k, namespace, chars):
 @click.command(name="retrieve")
 @click.option("--txid", required=True, help="Archive transaction id")
 @click.option("--out", type=click.Path(), default=None, help="Write decrypted bytes here (else stdout)")
-def retrieve(txid, out):
+@click.option("--partial", is_flag=True, help="When a chain is broken, still write the part that can be rebuilt")
+def retrieve(txid, out, partial):
     """Deep-recall by txid: fetch the full encrypted record and decrypt it (byte-identical)."""
     passphrase = _resolve_passphrase(confirm=False)
     cfg = Config.load()
     store = _open(cfg)
     try:
-        data = Archiver(cfg, store).retrieve(txid, passphrase)
+        arch = Archiver(cfg, store)
+        row = arch.astore.get_archive(txid)
+        if row is not None and (row["kind"] or "full") in ("anchor", "delta"):
+            data, chain_report = arch.retrieve_chain(txid, passphrase)
+            if not chain_report["complete"] and not data:
+                click.secho(f"✗ chain for {txid} recovers nothing — stopped at "
+                            f"{chain_report.get('stopped_at')}: {chain_report.get('reason')}", fg="red")
+                store.close()
+                sys.exit(1)
+            if not chain_report["complete"]:
+                click.secho(f"  note: chain incomplete — recovered {chain_report['recovered_bytes']} bytes "
+                            f"to {chain_report.get('head')}; stopped at {chain_report.get('stopped_at')}: "
+                            f"{chain_report.get('reason')}", fg="yellow", err=True)
+                if not partial:
+                    click.secho("✗ not written: this is not the whole session (--partial writes what was rebuilt)",
+                                fg="red", err=True)
+                    store.close()
+                    sys.exit(1)
+        else:
+            data = arch.retrieve(txid, passphrase)
     except (CryptoError, FileNotFoundError) as e:
         click.secho(f"✗ {e}", fg="red")
         store.close()
@@ -382,11 +404,13 @@ def retrieve(txid, out):
 
 
 @click.command(name="shred")
-@click.option("--txid", required=True, help="Archive transaction id to crypto-shred")
+@click.option("--txid", required=False, default="", help="Archive transaction id to crypto-shred")
+@click.option("--session", "session_title", default="", help="Erase a WHOLE session by title (every anchor, delta and legacy whole)")
+@click.option("--namespace", "shred_namespace", default=None, help="Silo for --session")
 @click.option("--yes", is_flag=True, help="Skip the confirmation prompt")
 @click.option("--soft", is_flag=True, help="Keep the local cleartext snapshot for browsing "
               "(default HARD shred also purges the snapshot + its FTS/vector rows)")
-def shred(txid, yes, soft):
+def shred(txid, yes, soft, session_title, shred_namespace):
     """Crypto-shred: destroy the local key → the permanent ciphertext becomes unrecoverable.
 
     This is how "permanent but erasable" works: the record stays on the substrate forever,
@@ -402,6 +426,77 @@ def shred(txid, yes, soft):
     those copies too for the guarantee to be real.
     """
     mode = "soft (snapshot kept)" if soft else "HARD (snapshot purged)"
+    if session_title:
+        # Session shred: the same order as the single-record
+        # path — the person sees exactly what will go, every plaintext TWIN
+        # goes first, the epoch branch speaks, and only then keys.
+        cfg = Config.load()
+        ns = shred_namespace or getattr(cfg, "archive_namespace", "private")
+        store_ro = _open(cfg)
+        try:
+            from .archiver import Archiver as _A
+            rows = _A(cfg, store_ro).astore.session_records(session_title, ns)
+        finally:
+            store_ro.close()
+        from .captured import staged_of_session
+        if not rows:
+            for ln in staged_of_session(Path(CONFIG_DIR), session_title, ns, [])[1]:
+                click.secho(f"  {ln}", fg="yellow")
+            click.secho(f"✗ no records for session {session_title!r} in namespace {ns!r}", fg="red")
+            sys.exit(1)
+        listing = "\n".join(f"    {r['txid']}  {r['kind'] or 'full'}  {r['n_bytes']}B" for r in rows)
+        if not yes and not click.confirm(
+            f"Permanently erase session {session_title!r} (namespace {ns!r}): {len(rows)} record(s) [{mode}]?\n{listing}\n"
+            "Without key backups every one becomes undecryptable.",
+            default=False,
+        ):
+            click.echo("  Aborted.")
+            return
+        gone_all = []
+        try:
+            from .captured import shred_twin
+            for r in rows:
+                gone_all += shred_twin(Path(CONFIG_DIR), cfg, r["txid"])
+        except Exception as e:
+            click.secho(f"✗ could not remove a captured-session document: {type(e).__name__}: {e}", fg="red")
+            sys.exit(1)
+        from ..epoch import current_epoch_id
+        if current_epoch_id(Path(CONFIG_DIR)) is not None:
+            from .captured import session_shred_epoch_lines
+            for ln in session_shred_epoch_lines(Path(CONFIG_DIR), session_title, ns, rows, gone_all):
+                click.secho(f"  {ln}", fg="yellow")
+        else:
+            for g in gone_all:
+                click.secho(f"  removed captured-session document {g} (tombstoned; its index rows drop at the next "
+                            "`lbrain epoch build`)", fg="yellow")
+        store = _open(cfg, write=True)
+        try:
+            n = Archiver(cfg, store).shred_session(session_title, ns, purge_snapshot=not soft)
+        except CryptoError as e:
+            click.secho(f"✗ refused: {e}", fg="red")
+            store.close()
+            sys.exit(1)
+        store.close()
+        click.secho(f"✓ Crypto-shredded session {session_title!r} \u2014 {n} record(s), every key destroyed.", fg="green")
+        return
+    if not txid:
+        click.secho("✗ give --txid or --session", fg="red"); sys.exit(2)
+    # A link that later captures need is refused HERE, before the prompt, the document removal, the tombstone and any
+    # printed instruction: an epoch home never reaches the check in Archiver.shred.
+    from ..epoch import current_epoch_id as _epoch_id
+    _cfg = Config.load()
+    if Path(_cfg.db_path).exists() or _epoch_id(Path(CONFIG_DIR)) is not None:
+        store_ro = _open(_cfg)
+        try:
+            from .storage import ArchiveStore
+            _a = ArchiveStore(store_ro.db, store_ro.embedding_dim, write=False)
+            why = _a.load_bearing(txid) if _a.has_archive_tables() else ""
+        finally:
+            store_ro.close()
+        if why:
+            click.secho(f"✗ refused: {why}", fg="red")
+            click.secho("  nothing was removed or changed.", fg="red")
+            sys.exit(1)
     if not yes and not click.confirm(
         f"Permanently destroy the key for {txid} [{mode}]? Without a key backup the "
         "record becomes undecryptable.",
@@ -452,7 +547,12 @@ def shred(txid, yes, soft):
         for ln in same_bytes_lines(Path(CONFIG_DIR), cfg, txid):
             click.secho(f"  {ln}", fg="yellow")
     store = _open(cfg, write=True)
-    had_key = Archiver(cfg, store).shred(txid, purge_snapshot=not soft)
+    try:
+        had_key = Archiver(cfg, store).shred(txid, purge_snapshot=not soft)
+    except CryptoError as e:
+        click.secho(f"✗ refused: {e}", fg="red")
+        store.close()
+        sys.exit(1)
     store.close()
     detail = "key destroyed" + ("" if soft else " + local snapshot purged")
     if had_key:
@@ -546,6 +646,74 @@ def archives_cmd(namespace, verify):
             f"\n  {settled}/{arweave_total} Arweave record(s) confirmed settled on-chain.",
             fg=("green" if settled == arweave_total else "yellow"),
         )
+
+
+@click.command(name="archive-prune-report")
+@click.option("--namespace", default=None, help="Restrict to a silo")
+def archive_prune_report(namespace):
+    """A SIZE report: how many bytes older captures hold. It deletes nothing, and it is NOT permission to delete.
+
+    A record is listed only when a newer anchor of its session round-trips
+    (decrypts to its recorded whole hash): legacy whole captures superseded
+    by a chain, and chain links behind a newer verified anchor. After a
+    session was REWRITTEN, its older chain may hold text that is nowhere
+    else, and it is listed too."""
+    from .archiver import Archiver as _Arch
+    passphrase = archive_passphrase()
+    cfg = Config.load()
+    store = _open(cfg)
+    try:
+        arch = _Arch(cfg, store)
+        rows = []
+        namespaces = [namespace] if namespace else [None]
+        seen = set()
+        for ns in namespaces:
+            for r in arch.astore.db.execute(
+                    "SELECT txid, title, namespace, n_bytes, kind, prev_txid, result_hash FROM archives WHERE shredded = 0"):
+                if ns and r["namespace"] != ns:
+                    continue
+                rows.append(dict(r))
+        by_title: dict = {}
+        for r in rows:
+            by_title.setdefault((r["title"], r["namespace"]), []).append(r)
+        deletable, kept_anchor_unverified = [], 0
+        for (title, ns), lst in sorted(by_title.items()):
+            anchors = sorted((r for r in lst if (r["kind"] or "full") == "anchor"),
+                             key=lambda r: r["txid"])
+            verified_anchor = None
+            if passphrase:
+                # verify anchors newest-first by chain order in the table
+                ordered = [r for r in arch.astore.session_records(title, ns)
+                           if (r["kind"] or "full") == "anchor"]
+                for a in reversed(ordered):
+                    try:
+                        data, rep = arch.retrieve_chain(a["txid"], passphrase)
+                        if rep.get("complete"):
+                            verified_anchor = dict(a)
+                            break
+                    except Exception:
+                        continue
+            if verified_anchor:
+                # redundant = everything of this session archived BEFORE the
+                # verified anchor: older anchors, their deltas, legacy wholes.
+                # Links at or after the anchor are the live chain: never listed.
+                pos = next(i for i, r in enumerate(arch.astore.session_records(title, ns))
+                           if r["txid"] == verified_anchor["txid"])
+                for r in list(arch.astore.session_records(title, ns))[:pos]:
+                    deletable.append(dict(r))
+            elif anchors:
+                kept_anchor_unverified += len(lst)
+        total = sum(int(r["n_bytes"] or 0) for r in deletable)
+        click.secho("Archive size report (nothing deleted; NOT permission to delete)", fg="cyan")
+        click.echo("  a listed record may hold text that exists nowhere else (an older version of a rewritten session)")
+        click.echo(f"  held by older captures: {len(deletable)} record(s), {total} payload bytes")
+        for r in deletable:
+            click.echo(f"    {r['txid']}  {r['title']}  {r['kind']}  {r['n_bytes']}B")
+        if kept_anchor_unverified:
+            click.echo(f"  note: {kept_anchor_unverified} record(s) sit behind an anchor that did not verify "
+                       "(no passphrase or unreadable); none of them counted deletable.")
+    finally:
+        store.close()
 
 
 @click.command(name="sweep-status")
@@ -649,7 +817,7 @@ def capture_pointer(hours):
         click.echo(ln)
 
 
-_COMMANDS = [capture_pointer, archive, capture, recall, recall_session, retrieve, shred, archive_status, archives_cmd, sweep_status, archive_chunks_reindex]
+_COMMANDS = [capture_pointer, archive, capture, recall, recall_session, retrieve, shred, archive_status, archives_cmd, sweep_status, archive_chunks_reindex, archive_prune_report]
 
 
 def register(main) -> None:

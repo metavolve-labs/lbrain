@@ -95,12 +95,22 @@ def full_text(home: Path, txid: str, meta: dict | None) -> str | None:
         except OSError:
             data = None
     if data is None:
+        data = _chain_bytes_from_home(Path(home), txid, want)
+    if data is None:
         try:
             from . import crypto
             from .archiver import Keystore, LocalTransport
             from .config import archive_passphrase
             pw = archive_passphrase()
             key = Keystore(Path(home) / "keys").get(txid) if pw else None
+            if key is not None:
+                _kind = ""
+                try:
+                    _kind = json.loads((Path(home) / "archive" / f"{txid}.tags.json").read_text(encoding="utf-8")).get("LBrain-Kind", "")
+                except Exception:
+                    _kind = ""
+                if _kind == "delta":
+                    key = None   # a delta alone is a fragment
             if key is not None:
                 b = crypto.decrypt(LocalTransport(Path(home) / "archive").get(txid), key, pw)
                 if not want or hashlib.sha256(b).hexdigest() == want:
@@ -113,6 +123,59 @@ def full_text(home: Path, txid: str, meta: dict | None) -> str | None:
     # which is right for a snapshot of how a session began and wrong for "what was decided before the boundary".
     rendered = render_transcript_jsonl(data, cap=10 ** 12)   # bytes in: rendered line by line, never decoded whole
     return keep_newest(rendered if rendered is not None else _decode_text(data))
+
+
+def _chain_bytes_from_home(home: Path, txid: str, want: str = "", passphrase: str | None = None) -> bytes | None:
+    """Rebuild a chain capture from the home's own blobs and keys: walk LBrain-Prev-Txid links in the <txid>.tags.json sidecars
+    from the newest anchor forward, verifying the recorded whole hash where
+    a spool meta still names it. None when this txid is not a readable chain."""
+    import hashlib as _hl
+    try:
+        from . import crypto
+        from .archiver import Keystore, LocalTransport
+        from .config import archive_passphrase
+        pw = passphrase or archive_passphrase()
+        if not pw:
+            return None
+        ks, tr = Keystore(home / "keys"), LocalTransport(home / "archive")
+        def tags_of(t):
+            try:
+                return json.loads((home / "archive" / f"{t}.tags.json").read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+        def plain_of(t):
+            key = ks.get(t)
+            return crypto.decrypt(tr.get(t), key, pw) if key is not None else None
+        tags = tags_of(txid)
+        if tags.get("LBrain-Kind") not in ("anchor", "delta"):
+            return None
+        chain, seen = [txid], {txid}
+        while tags.get("LBrain-Prev-Txid"):
+            prev = tags["LBrain-Prev-Txid"]
+            if prev in seen or len(chain) > 10000:
+                return None   # a link cycle or an absurd chain
+            seen.add(prev)
+            chain.append(prev)
+            tags = tags_of(prev)
+        chain.reverse()
+        if tags_of(chain[0]).get("LBrain-Kind") != "anchor":
+            return None   # never start the state from a delta tail
+        state = b""
+        for i, t in enumerate(chain):
+            b = plain_of(t)
+            if b is None:
+                return None   # never a prefix as the session
+            kind = tags_of(t).get("LBrain-Kind")
+            if kind == "delta":
+                from .archiver import DELTA_HEADER
+                if b.startswith(DELTA_HEADER):
+                    b = b[len(DELTA_HEADER):]
+            state = b if kind == "anchor" or i == 0 else state + b
+        if want and _hl.sha256(state).hexdigest() != want:
+            return None
+        return state
+    except Exception:
+        return None
 
 
 FULL_TEXT_CAP = 1_000_000
@@ -167,7 +230,9 @@ def served_archives(db_path: Path, *, immutable: bool = False) -> list[dict]:
         if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='archives'").fetchone():
             return []
         skip = ArchiveStore.superseded_ids(SimpleNamespace(db=con))
-        rows = con.execute("SELECT archive_id, txid, title, snapshot, tags, namespace, n_bytes, created "
+        cols = {r[1] for r in con.execute("PRAGMA table_info(archives)")}
+        whole = "CASE WHEN total_bytes > 0 THEN total_bytes ELSE n_bytes END" if "total_bytes" in cols else "n_bytes"
+        rows = con.execute(f"SELECT archive_id, txid, title, snapshot, tags, namespace, n_bytes, {whole} AS whole_bytes, created "
                            "FROM archives WHERE shredded = 0").fetchall()
         return [dict(r) for r in rows if r["archive_id"] not in skip]
     finally:
@@ -350,6 +415,64 @@ def same_bytes_lines(home: Path, cfg, txid: str) -> list[str]:
             "readable after this shred; shred that record too to remove it."]
 
 
+def staged_of_session(home: Path, title: str, namespace: str, rows: list) -> tuple[list[str], list[str]]:
+    """(steps, lines) for captures of a session that are staged and not archived yet: the next build would archive them,
+    so erasing the session must remove them. One whose bytes are already a record in ``rows`` is left out: its record's
+    tombstone makes the build remove it."""
+    import shlex
+
+    from ..spool import META_SUFFIX, PAYLOAD_SUFFIX, staged_items
+    known = {str(r["source_hash"] or "") for r in rows}
+    steps, lines = [], []
+    for meta in staged_items(Path(home)):
+        m = _read_json(meta)
+        if str(m.get("title") or "") != title or str(m.get("namespace") or namespace) != namespace:
+            continue
+        if str(m.get("sha256") or "") in known:
+            continue
+        payload = meta.with_name(meta.name[: -len(META_SUFFIX)] + PAYLOAD_SUFFIX)
+        steps.append(f"shred -u {shlex.quote(str(payload))} {shlex.quote(str(meta))}")
+        lines.append(f"a capture of this session is still staged ({meta.name}, {m.get('size')} bytes, captured "
+                     f"{m.get('captured_at')}): the next `lbrain epoch build` archives it unless it is removed first")
+    return steps, lines
+
+
+def session_shred_epoch_lines(home: Path, title: str, namespace: str, rows: list, gone: list[str]) -> list[str]:
+    """What `lbrain shred --session` says on an EPOCH home, where the command itself cannot destroy a key: what is gone,
+    what remains, and ONE command that erases the whole session (staged captures, staged copies, every key, then one
+    build, whose keyless-receipt heal marks the records shredded and purges their snapshots and vectors)."""
+    import shlex
+
+    from ..spool import META_SUFFIX, PAYLOAD_SUFFIX, receipted_items, staged_items, sweep_receipt_path
+    home = Path(home)
+    receipts = {str(_read_json(sweep_receipt_path(m)).get("txid") or ""): m for m in receipted_items(home)}
+    staged = {str(_read_json(m).get("sha256") or "") for m in staged_items(home)}
+    steps, lines = staged_of_session(home, title, namespace, rows)
+    unindexed = []
+    for r in rows:
+        key = home / "keys" / f"{r['txid']}.key"
+        meta = receipts.get(r["txid"])
+        if meta is None and str(r["source_hash"] or "") in staged:
+            continue                      # published, not receipted: the tombstone makes the build remove key and payload
+        if meta is not None:
+            payload = meta.with_name(meta.name[: -len(META_SUFFIX)] + PAYLOAD_SUFFIX)
+            if payload.is_file():
+                steps.append(f"shred -u {shlex.quote(str(payload))}")
+        else:
+            unindexed.append(r["txid"])
+        if key.is_file():
+            steps.append(f"shred -u {shlex.quote(str(key))}")
+    out = [f"plaintext captured-session documents removed: {', '.join(gone) if gone else 'none existed'}. {len(rows)} "
+           "encrypted record(s), their keys and their recall snapshots REMAIN: an epoch home refuses the key shred here."]
+    out += lines
+    out.append("to erase the whole session, run: " + " && ".join(steps + ["lbrain epoch build"])
+               + "  (epochs retained from before keep their copy until pruned)")
+    if unindexed:
+        out.append(f"{len(unindexed)} record(s) have no sweep receipt ({', '.join(unindexed)}): undecryptable once the "
+                   "key is gone, but no build purges their recall snapshot")
+    return out
+
+
 def shred_epoch_lines(home: Path, cfg, txid: str, gone: list[str]) -> list[str]:
     """What `lbrain shred` says on an EPOCH home, after unlinking the twin and before refusing the key shred (CSO
     04:02Z ruling): (a) the plaintext document is gone for good while the encrypted record, its key and its recall
@@ -472,9 +595,9 @@ def write_captured_docs(home: Path, cfg, db_path: Path, *, plan: list[dict] | No
             rep["excluded"] += 1
             continue
         fname = doc_name(sid, a["title"], a["txid"])
-        if fname in chosen and chosen[fname][0] >= int(a["n_bytes"] or 0):
+        if fname in chosen and chosen[fname][0] >= int(a["whole_bytes"] or 0):
             continue
-        chosen[fname] = (int(a["n_bytes"] or 0), a, meta, sid, source_path)
+        chosen[fname] = (int(a["whole_bytes"] or 0), a, meta, sid, source_path)
     for fname, (_, a, meta, sid, source_path) in sorted(chosen.items()):
         p = root / fname
         if p.is_file() and _doc_txid(p) == a["txid"]:

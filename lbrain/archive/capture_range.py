@@ -137,7 +137,9 @@ def project(db, home, cfg, record, stream):
             or _keep_out(cfg, sid, source) or is_excluded_path(Path(source))
             or any(m and m in source for m in cfg.exclude_path_markers)):
         return None
-    row = db.execute("SELECT n_bytes, tags FROM archives WHERE txid=? AND source_hash=? AND shredded=0",
+    cols = {r[1] for r in db.execute("PRAGMA table_info(archives)")}
+    size = "CASE WHEN total_bytes > 0 THEN total_bytes ELSE n_bytes END" if "total_bytes" in cols else "n_bytes"
+    row = db.execute(f"SELECT {size}, tags FROM archives WHERE txid=? AND source_hash=? AND shredded=0",
                      (record["txid"], record["sha256"])).fetchone()
     if not row or type(row[0]) is not int or row[0] <= 0 or row[0] != meta.get("size"):
         return None
