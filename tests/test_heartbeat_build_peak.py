@@ -9,7 +9,7 @@ import pytest
 HOOK = Path(__file__).resolve().parents[1] / "contrib" / "hooks" / "lbrain-heartbeat.sh"
 
 
-def beat(tmp_path, build, *, timeout="20", path=None):
+def beat(tmp_path, build, *, timeout="20", path=None, kill_after="30"):
     home = tmp_path / "home"
     (home / "epochs" / "e1").mkdir(parents=True)
     (home / "epochs" / "e1" / "brain.db").write_bytes(b"x")
@@ -29,13 +29,13 @@ def beat(tmp_path, build, *, timeout="20", path=None):
     hook = HOOK
     if path:
         hook = tmp_path / "hook.sh"
-        hook.write_text(HOOK.read_text().replace("/usr/bin/time", path))
+        hook.write_text(HOOK.read_text().replace("/usr/bin/time", path).replace("--kill-after=30", f"--kill-after={kill_after}"))
     subprocess.run(["bash", str(hook), "--cron"], env=env, timeout=60, check=False, capture_output=True)
     return (home / "heartbeat.log").read_text()
 
 
 needs_gnu_time = pytest.mark.skipif(
-    subprocess.run("/usr/bin/time -q -f %M true", shell=True, capture_output=True).returncode != 0, reason="no GNU time")
+    subprocess.run("/usr/bin/time -q -f %M sh -c 'kill -9 $$'", shell=True, capture_output=True).returncode != 137, reason="no GNU time")
 HOLD = "python3 -c 'import sys, time; x = bytearray(200 * 2**20); time.sleep(float(sys.argv[1]))'"
 
 
@@ -71,3 +71,27 @@ def test_a_failed_build_keeps_its_exit_code(tmp_path):
 
 def test_a_build_over_the_limit_is_still_called_killed(tmp_path):
     assert "BUILD KILLED at the 1s timeout" in beat(tmp_path, "exec sleep 20", timeout="1")
+
+
+def test_an_old_gnu_time_does_not_turn_a_killed_build_into_a_failed_one(tmp_path):
+    """GNU time before 1.9 returns the bare signal number for a killed child. The probe must reject it."""
+    old = tmp_path / "old-time"
+    old.write_text("""#!/usr/bin/env python3
+import subprocess, sys
+a = sys.argv[1:]
+out = None
+while a and a[0].startswith("-"):
+    if a[0] == "-q": a = a[1:]
+    else:
+        if a[0] == "-o": out = a[1]
+        a = a[2:]
+rc = subprocess.call(a)
+if out: open(out, "w").write("1024\\n")
+sys.exit(-rc if rc < 0 else rc)
+""")
+    old.chmod(0o755)
+    # Ignores TERM, so the timeout has to KILL it and is itself reported as killed.
+    build = "trap '' TERM; end=$((SECONDS + 60)); while [ $SECONDS -lt $end ]; do sleep 0.2; done"
+    assert "--kill-after=30" in HOOK.read_text()
+    log = beat(tmp_path, build, timeout="1", path=str(old), kill_after="2")
+    assert "BUILD KILLED at the 1s timeout" in log and "BUILD FAILED" not in log, log

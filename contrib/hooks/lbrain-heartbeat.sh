@@ -300,9 +300,11 @@ refresh_index() {  # import any lair/memory edits + embed a SMALL stale backlog
       # peak_proc on the build's log line is the resident peak of its LARGEST SINGLE PROCESS, not the total: a build runs
       # its stages as child processes, and a cgroup ceiling counts them together. On a killed build it covers only the
       # processes that were reaped, so read it as "at least". GNU time passes the exit code through (124 and 137
-      # included); without it the build runs as before and the line carries no figure.
+      # included); without a usable one the build runs as before and the line carries no figure.
       local peakf="" peak="" timer=()
-      if /usr/bin/time -q -f %M true >/dev/null 2>&1 && peakf=$(mktemp 2>/dev/null); then
+      # The probe kills a child on purpose: GNU time before 1.9 returns the bare signal number (9, not 137), which would
+      # turn BUILD KILLED below into BUILD FAILED and skip the staging sweep. Such a time is not used.
+      if [ "$(/usr/bin/time -q -f %M sh -c 'kill -9 $$' >/dev/null 2>&1; echo $?)" = 137 ] && peakf=$(mktemp 2>/dev/null); then
         timer=(/usr/bin/time -q -f %M -o "$peakf")
       fi
       nice -n 19 ionice -c 3 "${timer[@]}" timeout --kill-after=30 "${LBRAIN_BUILD_TIMEOUT:-1800}" "$LB" epoch build >>"$LOG" 2>&1 || brc=$?
