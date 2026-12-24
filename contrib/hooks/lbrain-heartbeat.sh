@@ -297,19 +297,33 @@ refresh_index() {  # import any lair/memory edits + embed a SMALL stale backlog
       local brc=0 bt0; bt0=$(date +%s)
       # --kill-after: the whole process group is KILLed 30 s after TERM, so no capture child of a killed build is
       # still writing when its staging is swept below. timeout then returns 137, not 124, when the KILL was needed.
-      nice -n 19 ionice -c 3 timeout --kill-after=30 "${LBRAIN_BUILD_TIMEOUT:-1800}" "$LB" epoch build >>"$LOG" 2>&1 || brc=$?
+      # peak_proc on the build's log line is the resident peak of its LARGEST SINGLE PROCESS, not the total: a build runs
+      # its stages as child processes, and a cgroup ceiling counts them together. On a killed build it covers only the
+      # processes that were reaped, so read it as "at least". GNU time passes the exit code through (124 and 137
+      # included); without a usable one the build runs as before and the line carries no figure.
+      local peakf="" peak="" timer=()
+      # The probe kills a child on purpose: GNU time before 1.9 returns the bare signal number (9, not 137), which would
+      # turn BUILD KILLED below into BUILD FAILED and skip the staging sweep. Such a time is not used.
+      if [ "$(/usr/bin/time -q -f %M sh -c 'kill -9 $$' >/dev/null 2>&1; echo $?)" = 137 ] && peakf=$(mktemp 2>/dev/null); then
+        timer=(/usr/bin/time -q -f %M -o "$peakf")
+      fi
+      nice -n 19 ionice -c 3 "${timer[@]}" timeout --kill-after=30 "${LBRAIN_BUILD_TIMEOUT:-1800}" "$LB" epoch build >>"$LOG" 2>&1 || brc=$?
+      if [ -n "$peakf" ]; then
+        peak=$(tail -n 1 "$peakf" 2>/dev/null); rm -f "$peakf"
+        case "$peak" in ''|*[!0-9]*) peak="";; *) peak=" peak_proc=$((peak / 1024))MB";; esac
+      fi
       # A build that fails or is killed must say so (2026-11-23: nine hourly builds of one home were killed at the
       # timeout, nothing was logged, the unit reported success and the brain went 11 h stale).
       if [ "$brc" -eq 124 ] || [ "$brc" -eq 137 ]; then
-        printf '[%s] epoch home: BUILD KILLED at the %ss timeout after %ss; CURRENT is unchanged and STALE; a .building folder is left behind. The home has outgrown the timeout: check its sources and exclude_path_markers\n' \
-          "$(date -Is)" "${LBRAIN_BUILD_TIMEOUT:-1800}" "$(( $(date +%s) - bt0 ))" >>"$LOG" 2>&1
+        printf '[%s] epoch home: BUILD KILLED at the %ss timeout after %ss%s; CURRENT is unchanged and STALE; a .building folder is left behind. The home has outgrown the timeout: check its sources and exclude_path_markers\n' \
+          "$(date -Is)" "${LBRAIN_BUILD_TIMEOUT:-1800}" "$(( $(date +%s) - bt0 ))" "$peak" >>"$LOG" 2>&1
         # A killed build's staging is swept here by the engine's own cleaner, which removes only staging whose builder
         # is provably dead; --keep is set high so no finished epoch is pruned by this call. (2026-12-10: one home was
         # killed at every beat for ten hours and each kill left 0.72 GB behind.)
         timeout 120 "$LB" epoch prune --keep 1000 >>"$LOG" 2>&1 || \
           printf '[%s] epoch home: the sweep after the killed build did not finish; staging may remain\n' "$(date -Is)" >>"$LOG" 2>&1
       elif [ "$brc" -ne 0 ]; then
-        printf '[%s] epoch home: BUILD FAILED rc=%s after %ss; CURRENT is unchanged\n' "$(date -Is)" "$brc" "$(( $(date +%s) - bt0 ))" >>"$LOG" 2>&1
+        printf '[%s] epoch home: BUILD FAILED rc=%s after %ss%s; CURRENT is unchanged\n' "$(date -Is)" "$brc" "$(( $(date +%s) - bt0 ))" "$peak" >>"$LOG" 2>&1
         # K-0030: a .failed copy newer than this build's start is the engine's refusal signal (epoch_build.py keeps the
         # staging as <epoch>.failed on any gate refusal). Record it so the next beat does not build the same inputs again.
         local fdir=""
@@ -321,7 +335,7 @@ refresh_index() {  # import any lair/memory edits + embed a SMALL stale backlog
             || printf '[%s] epoch home: REFUSAL seen but %s could not be written — the next beat WILL retry\n' "$(date -Is)" "$refused" >>"$LOG" 2>&1
         fi
       else
-        printf '[%s] epoch home: build ok in %ss\n' "$(date -Is)" "$(( $(date +%s) - bt0 ))" >>"$LOG" 2>&1
+        printf '[%s] epoch home: build ok in %ss%s\n' "$(date -Is)" "$(( $(date +%s) - bt0 ))" "$peak" >>"$LOG" 2>&1
       fi
       flock -u 9
     else
