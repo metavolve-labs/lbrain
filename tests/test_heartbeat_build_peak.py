@@ -1,4 +1,4 @@
-"""The heartbeat's "build ok" line carries the build's peak memory, and measuring it changes no build outcome."""
+"""The heartbeat's build line carries the peak memory of its largest process, and measuring it changes no build outcome."""
 import os
 import re
 import subprocess
@@ -34,10 +34,28 @@ def beat(tmp_path, build, *, timeout="20", path=None):
     return (home / "heartbeat.log").read_text()
 
 
-@pytest.mark.skipif(subprocess.run("/usr/bin/time -q -f %M true", shell=True, capture_output=True).returncode != 0, reason="no GNU time")
-def test_the_ok_line_carries_the_builds_peak(tmp_path):
-    log = beat(tmp_path, "exec python3 -c 'x = bytearray(200 * 2**20)'")
-    peak = re.search(r"build ok in \d+s peak=(\d+)MB", log)
+needs_gnu_time = pytest.mark.skipif(
+    subprocess.run("/usr/bin/time -q -f %M true", shell=True, capture_output=True).returncode != 0, reason="no GNU time")
+HOLD = "python3 -c 'import sys, time; x = bytearray(200 * 2**20); time.sleep(float(sys.argv[1]))'"
+
+
+@needs_gnu_time
+@pytest.mark.parametrize("build, timeout, line", [
+    (f"exec {HOLD} 0", "20", r"build ok in \d+s"),
+    (f"{HOLD} 0; exit 7", "20", r"BUILD FAILED rc=7 after \d+s"),
+    (f"exec {HOLD} 30", "3", r"BUILD KILLED at the 3s timeout after \d+s"),
+])
+def test_every_build_line_carries_the_peak(tmp_path, build, timeout, line):
+    log = beat(tmp_path, build, timeout=timeout)
+    peak = re.search(line + r" peak_proc=(\d+)MB", log)
+    assert peak, log
+    assert 200 <= int(peak[1]) < 400
+
+
+@needs_gnu_time
+def test_the_peak_is_the_largest_process_not_the_total(tmp_path):
+    log = beat(tmp_path, f"{HOLD} 2 & {HOLD} 2 & wait")
+    peak = re.search(r"build ok in \d+s peak_proc=(\d+)MB", log)
     assert peak, log
     assert 200 <= int(peak[1]) < 400
 
