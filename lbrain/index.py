@@ -11,6 +11,8 @@ from pathlib import Path
 import frontmatter
 import tiktoken
 
+from .folder_memo import FolderMemo
+
 WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
 HEADER_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
 # A line that declares this doc replaces another, e.g. "**Supersedes:** [[slug]]".
@@ -513,7 +515,7 @@ def _discover_file_root(root: Path) -> list[Path]:
     return [root]
 
 
-def discover(roots: list[Path]) -> list[Path]:
+def discover(roots: list[Path], folders: FolderMemo | None = None) -> list[Path]:
     """Find indexable *.md under each root, refusing any path that resolves
     outside the root that offered it, and skipping pre-change backup trees and
     operator-excluded trees (config `exclude_path_markers`).
@@ -525,7 +527,10 @@ def discover(roots: list[Path]) -> list[Path]:
     Git stores and checks out escaping symlinks verbatim. Verified end-to-end
     2026-07-28 (red-team finding 2). This is the single choke point for both
     `import` and `stale`.
+
+    `folders` remembers resolved folders for this scan only; without one, this call makes its own (folder_memo.py).
     """
+    folders = FolderMemo() if folders is None else folders
     paths: list[Path] = []
     for root in roots:
         if _is_file_root(root):
@@ -541,7 +546,7 @@ def discover(roots: list[Path]) -> list[Path]:
             if is_excluded_path(p):
                 continue
             try:
-                rp = p.resolve()
+                rp = Path(folders.realpath(p))
             except OSError:
                 continue  # broken symlink / loop
             if not rp.is_file():

@@ -984,12 +984,14 @@ def import_cmd(paths: tuple[str, ...], prune: bool, force_prune: bool, confirm_d
 
     # Y2 (CSO 2026-09-16): ONE transaction across every root. An abort on a later root rolls back the earlier ones;
     # a non-epoch home never keeps a partial scan, and an epoch candidate never carries one.
+    from .folder_memo import FolderMemo
+    folders = FolderMemo()   # this scan's own, dropped with it: resolved folders are never kept between two runs
     with store.transaction():
         # Rows written before paths were canonical (or through a symlink introduced since) are rewritten to
         # their realpath first, so the scan below finds them and DD-01 can collapse spelling twins.
-        canonicalised = store.canonicalise_abs_paths()
+        canonicalised = store.canonicalise_abs_paths(folders)
         for src in sources:
-            files = discover([src])
+            files = discover([src], folders)
             click.echo(f"  scanning {src} → {len(files)} markdown files")
             # A-591 shape (2026-09-16, CCO): a scan is COMPLETE or the build ABORTS. A file discovered but gone at parse time
             # (a seat renamed a mail in a source root) triggers ONE bounded re-discovery of that root: whatever the root holds
@@ -1002,7 +1004,7 @@ def import_cmd(paths: tuple[str, ...], prune: bool, force_prune: bool, confirm_d
                 path = queue.pop(0)
                 if path in done:
                     continue
-                real = os.path.realpath(str(path))
+                real = folders.realpath(str(path))
                 if real in real_seen:
                     aliases.setdefault(real_seen[real], []).append(str(path))
                     aliased += 1
@@ -1016,7 +1018,8 @@ def import_cmd(paths: tuple[str, ...], prune: bool, force_prune: bool, confirm_d
                     reconciles += 1
                     if reconciles > RECONCILE_BOUND:
                         raise click.ClickException(f"import ABORTED: {src} changed under the scan more than {RECONCILE_BOUND} times (last: {path}); a churning root cannot be published as complete")
-                    now = discover([src])
+                    folders = FolderMemo()   # the root moved under the scan: trust no folder looked up before that
+                    now = discover([src], folders)
                     added = [f for f in now if f not in done and f not in queue and f != path]
                     if path in now:
                         if path in retried:
@@ -1037,7 +1040,7 @@ def import_cmd(paths: tuple[str, ...], prune: bool, force_prune: bool, confirm_d
                 # collision (e.g. three plates each with a root `_INDEX.md`)
                 # must not thrash one row on every import.
                 doc.rel_path, existing_hash = store.resolve_rel_path(
-                    doc.rel_path, str(doc.path), Path(src).name)
+                    doc.rel_path, str(doc.path), Path(src).name, folders)
                 seen_rels.add(doc.rel_path)
                 real_seen[real] = doc.rel_path
                 # Supersession edges are resolved at search time, so keep them current

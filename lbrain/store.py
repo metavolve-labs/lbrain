@@ -409,7 +409,8 @@ class Store:
         ).fetchone()
         return row["doc_hash"] if row else None
 
-    def resolve_rel_path(self, rel_path: str, abs_path: str, src_name: str) -> tuple[str, str | None]:
+    def resolve_rel_path(self, rel_path: str, abs_path: str, src_name: str,
+                         folders=None) -> tuple[str, str | None]:
         """Cross-source rel_path collision guard (MS-01, 2026-08-31).
 
         Row identity is the FILE, not the bare key: rel_path is PRIMARY KEY but
@@ -436,7 +437,8 @@ class Store:
         # spelling the scan used, the second spelling read as a DIFFERENT live file and took a
         # disambiguated key of its own (the twin rows Prism measured: 116-120 duplicate hashes).
         # upsert_doc stores the same realpath, so the lookups below match what is stored.
-        abs_path = os.path.realpath(abs_path)
+        # `folders`: the running scan's FolderMemo, if there is one (folder_memo.py).
+        abs_path = folders.realpath(abs_path) if folders is not None else os.path.realpath(abs_path)
         # DD-01: prefer the row whose key MATCHES the freshly-computed rel_path,
         # and order the fallback — on a brain with historical duplicate-abs_path
         # twins, a bare fetchone() picks a row nondeterministically, which could
@@ -569,18 +571,19 @@ class Store:
         self.db.execute("DELETE FROM fts_chunks WHERE rel_path = ?", (rel_path,))
         self.db.execute("DELETE FROM chunks WHERE rel_path = ?", (rel_path,))
 
-    def canonicalise_abs_paths(self) -> int:
+    def canonicalise_abs_paths(self, folders=None) -> int:
         """Rewrite every stored abs_path to its realpath (2026-10-30). Runs at the start of every
         import, so a brain built before paths were canonical, or a symlink introduced after a
         row was written, converges on the first scan: twin rows that differed only in spelling
         become equal-abs_path twins, which is exactly the shape DD-01 (dedupe_identity) was
         written to collapse. Nothing is deleted here. Returns the number of rows rewritten.
 
-        Every import pays one realpath per row; discover() already pays one resolve per file,
-        so this at most doubles a cost the scan already carries."""
+        Every import pays one realpath per row. With the scan's `folders` (folder_memo.py) the
+        folders are looked up once for this pass and the scan together."""
+        realpath = folders.realpath if folders is not None else os.path.realpath
         n = 0
         for r in self.db.execute("SELECT rel_path, abs_path FROM docs").fetchall():
-            rp = os.path.realpath(r["abs_path"])
+            rp = realpath(r["abs_path"])
             if rp != r["abs_path"]:
                 self.db.execute("UPDATE docs SET abs_path = ? WHERE rel_path = ?", (rp, r["rel_path"]))
                 n += 1
