@@ -120,11 +120,13 @@ def test_it_landed_and_the_second_send_is_refused(run):
 def test_a_refusal_is_not_tried_again(run):
     g, err, waits = run(posts=["refuse"])
     assert isinstance(err, RuntimeError) and "refused" in str(err) and len(g.sent) == 1 and waits == []
+    assert "not known" not in str(err)
 
 
 def test_a_refusal_after_a_drop_that_did_not_land_is_a_failure(run):
     g, err, _ = run(posts=["drop", "refuse"])
     assert isinstance(err, RuntimeError) and g.landed == set() and len(g.sent) == 2
+    assert "not known" in str(err) and g.sent[0] in str(err)
 
 
 def test_it_gives_up_and_names_the_id(run):

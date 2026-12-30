@@ -244,7 +244,10 @@ class ArweaveL1Transport:
             except Exception as e:
                 # After a drop, a refusal may only mean "I have this one already". Ask by id.
                 if not drops or uploader.tx_posted or not self._has(tx.id):
-                    raise RuntimeError(f"Arweave upload of {tx.id} was refused: {e}") from e
+                    # A gateway may take minutes to know an id, so after a drop "not known" is not "not landed".
+                    hint = "" if not drops else (" (after a dropped connection: whether it landed is not known, "
+                                                 "ask for this id again later)")
+                    raise RuntimeError(f"Arweave upload of {tx.id} was refused{hint}: {e}") from e
                 uploader.tx_posted = True
                 uploader.last_response_error = ""    # else the library starts its own wait, which crashes
                 if uploader.total_chunks <= 1:
