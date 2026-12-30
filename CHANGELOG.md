@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Import looks each folder up once per scan.** Every file's real path was resolved about five times, each time from the top
+  folder, which was most of an import's time on a slow drive (a WSL drive mount). Each scan now remembers resolved folders for
+  itself alone; the file is still checked every time, and a link is always resolved in full, so a link that leads out of its
+  source is refused as before. A loop of links is now skipped instead of stopping the import with a RuntimeError.
+
 - A relative `captured_snapshots_root` is now joined to the home, never to the current folder, by every reader
   (`lbrain shred`, `lbrain epoch build` and the config), so a shred and a build run from different folders use the
   same root and the shred sticks. When the old reading (the current folder) names a different folder that exists,
