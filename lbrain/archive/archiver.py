@@ -39,6 +39,19 @@ from .crypto import Keystore
 # ---------------------------------------------------------------------------
 
 
+# Waits after a dropped connection. Short on purpose: the callers run under time limits (a nightly archive job gives
+# one run 900 s).
+DROP_WAITS_S = (20, 60, 180)
+
+
+def _is_drop(e: Exception) -> bool:
+    """The connection failed or timed out (an SSL end-of-file included), as opposed to an answer we did not like."""
+    import requests
+
+    return isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+                          requests.exceptions.ChunkedEncodingError))
+
+
 def _content_txid(data: bytes) -> str:
     """Arweave-shaped id (43-char base64url of a 32-byte hash). Content-addressed,
     so the local transport is deterministic and naturally de-duplicates."""
@@ -179,24 +192,26 @@ class ArweaveL1Transport:
             self._wallet = _load_arweave_wallet(self._wallet_path)
         return self._wallet
 
-    def put(self, data: bytes, tags: dict[str, str]) -> str:
+    def put(self, data: bytes, tags: dict[str, str], on_signed=None) -> str:
         # Lazily imported — optional dep at runtime.
         import io
+        import requests
         from arweave import Transaction
         from arweave.transaction_uploader import get_uploader
 
-        tx = Transaction(self.wallet, data=data)
-        for k, v in tags.items():
-            # ASCII-sanitize: the lib's encode_tag can't handle non-ASCII (see _ascii_tag).
-            tx.add_tag(_ascii_tag(str(k)), _ascii_tag(str(v)))
-        # The uploader streams merkle chunk proofs computed from the tx's file_handler
-        # over the RAW bytes (self.data is base64-encoded, so it can't be used here).
-        # An in-memory data= tx has no handler, so point one at the bytes and prepare
-        # the chunks BEFORE signing — sign() commits to the data_root that
-        # prepare_chunks() sets, so the order matters.
-        tx.file_handler = io.BytesIO(data)
-        tx.prepare_chunks()
-        tx.sign()
+        def build():
+            tx = Transaction(self.wallet, data=data)      # asks the gateway for an anchor
+            for k, v in tags.items():
+                # ASCII-sanitize: the lib's encode_tag can't handle non-ASCII (see _ascii_tag).
+                tx.add_tag(_ascii_tag(str(k)), _ascii_tag(str(v)))
+            self._prepare_and_sign(tx, data)              # asks the gateway for the price
+            return tx
+
+        # Until something is posted, a dropped connection costs nothing: build again.
+        tx = self._patiently(build)
+        # The id is known and nothing has been sent: whoever must keep something for this id keeps it NOW.
+        if on_signed is not None:
+            on_signed(tx.id)
 
         # CHUNKED upload, not a single tx.send(): tx.send() posts the entire tx —
         # header AND data — in one request, which 413s once a session crosses the
@@ -204,14 +219,39 @@ class ArweaveL1Transport:
         # header, then streams the data in 256 KiB chunks (MAX_CHUNKS_IN_BODY=1), so
         # arbitrarily large sessions upload cleanly.
         #
-        # It also closes the "ghost txid" hole: upload_chunk() retries transient
-        # errors and RAISES on persistent failure, and we re-check is_complete before
-        # returning — so a txid is only ever returned for data that actually landed
+        # It also closes the "ghost txid" hole: upload_chunk() RAISES on failure (it does
+        # not retry a dropped connection; the loop below does), and we re-check is_complete
+        # before returning — so a txid is only ever returned for data that actually landed
         # on the network, never for a failed/rejected upload.
+        #
+        # A dropped connection does not say whether the post landed. The SAME signed
+        # transaction is sent again, never a new one: its id is fixed by the signature, and
+        # the network takes one id once, so a second send cannot be a second charge. Starting
+        # over would encrypt afresh and sign a new id, which CAN be charged twice.
         uploader = get_uploader(tx, io.BytesIO(data))
         guard = uploader.total_chunks + 16  # bound the loop; ~12 chunks for a 3 MB session
+        drops = 0
         while not uploader.is_complete and guard > 0:
-            uploader.upload_chunk()
+            try:
+                uploader.upload_chunk()
+            except requests.exceptions.RequestException as e:
+                if not _is_drop(e) or drops >= len(DROP_WAITS_S):
+                    raise RuntimeError(f"Arweave upload of {tx.id} stopped after {drops + 1} attempt(s); "
+                                       f"whether it landed is not known: {e}") from e
+                time.sleep(DROP_WAITS_S[drops])
+                drops += 1
+                continue
+            except Exception as e:
+                # After a drop, a refusal may only mean "I have this one already". Ask by id.
+                if not drops or uploader.tx_posted or not self._has(tx.id):
+                    # A gateway may take minutes to know an id, so after a drop "not known" is not "not landed".
+                    hint = "" if not drops else (" (after a dropped connection: whether it landed is not known, "
+                                                 "ask for this id again later)")
+                    raise RuntimeError(f"Arweave upload of {tx.id} was refused{hint}: {e}") from e
+                uploader.tx_posted = True
+                uploader.last_response_error = ""    # else the library starts its own wait, which crashes
+                if uploader.total_chunks <= 1:
+                    uploader.chunk_index = uploader.total_chunks     # a small body travels with the header
             guard -= 1
         if not uploader.is_complete:
             raise RuntimeError(
@@ -225,6 +265,36 @@ class ArweaveL1Transport:
             self.archive_dir.mkdir(parents=True, exist_ok=True)
             (self.archive_dir / f"{tx.id}.bin").write_bytes(data)
         return tx.id
+
+    @staticmethod
+    def _prepare_and_sign(tx, data: bytes) -> None:
+        import io
+
+        # The uploader streams merkle chunk proofs computed from the tx's file_handler
+        # over the RAW bytes (self.data is base64-encoded, so it can't be used here).
+        # An in-memory data= tx has no handler, so point one at the bytes and prepare
+        # the chunks BEFORE signing — sign() commits to the data_root that
+        # prepare_chunks() sets, so the order matters.
+        tx.file_handler = io.BytesIO(data)
+        tx.prepare_chunks()
+        tx.sign()
+
+    @staticmethod
+    def _patiently(call):
+        """Run ``call``, again after each wait in DROP_WAITS_S if the connection drops. Only for calls that post nothing."""
+        import requests
+
+        for wait in (*DROP_WAITS_S, None):
+            try:
+                return call()
+            except requests.exceptions.RequestException as e:
+                if wait is None or not _is_drop(e):
+                    raise
+                time.sleep(wait)
+
+    def _has(self, txid: str) -> bool:
+        """Does the gateway know this id, mined (200) or waiting to be (202)? No answer counts as no."""
+        return verify_on_chain(txid, self.gateway)["http"] in (200, 202)
 
     def balance_ar(self) -> tuple[str, float]:
         """The paying wallet's address and its balance in AR, read live from the gateway."""
@@ -619,10 +689,17 @@ class Archiver:
         if prev_txid:
             tags["LBrain-Prev-Txid"] = prev_txid
 
-        txid = self.transport.put(payload_env, tags)
-        del payload_env   # the encrypted copy is on disk; do not hold it through the snapshot
         # The wrapped DEK is stored LOCALLY ONLY — this is the deletable half of crypto-shred.
-        self.keystore.put(txid, key_env)
+        if isinstance(self.transport, ArweaveL1Transport):
+            # On the network it is stored BEFORE the first byte goes up: an upload that landed while its reply was lost
+            # can then still be opened by its id. If nothing landed, a passphrase-locked key for an id that does not
+            # exist is left behind, which opens nothing. The local store keeps its order (blob, then key): an epoch
+            # build takes a key on disk to mean that the blob is whole.
+            txid = self.transport.put(payload_env, tags, on_signed=lambda i: self.keystore.put(i, key_env))
+        else:
+            txid = self.transport.put(payload_env, tags)
+            self.keystore.put(txid, key_env)
+        del payload_env   # the encrypted copy is on disk; do not hold it through the snapshot
         self._check_float(txid)
 
         # The payload goes to the snapshot as BYTES: a transcript is rendered line by line, never decoded whole (a
